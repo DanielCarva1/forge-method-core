@@ -25,8 +25,8 @@ that an agent can implement receives `ready-for-agent`. See
 
 ### Domain docs
 
-This is a single-context repository. Read the root `CONTEXT.md` and relevant
-ADRs before naming or changing domain concepts. See `docs/agents/domain.md`.
+This is a single-context repository. Read the root `CONTEXT.md` and the relevant decisions indexed in
+`docs/adr/README.md` before naming or changing domain concepts. See `docs/agents/domain.md`.
 
 ## GitHub publication and authorship
 
@@ -40,3 +40,13 @@ ADRs before naming or changing domain concepts. See `docs/agents/domain.md`.
 - Do not add `Co-authored-by` or similar attribution trailers for an AI system.
 - Preserve the human maintainer as the project author. Do not rewrite existing
   authorship or contribution history.
+
+## Current documentation and cleanup
+
+`docs/architecture.md` describes the implementation; `docs/development-plan.md`
+tracks remaining work; `apps/desktop/design/design-system.md` owns current visual
+direction. Keep the desktop README as a short current checkpoint, not a diary.
+Remove superseded development assets, screenshots, logs and packages when replaced;
+do not retain historical implementations or alternate design folders. If an
+authorized deletion cannot finish, move the remainder into root `lixo` and report
+it. Preserve user data, credentials and dependencies/caches still in use.

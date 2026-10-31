@@ -1,7 +1,0 @@
-[package]
-name = "forge-core-governance"
-version.workspace = true
-edition.workspace = true
-
-[dependencies]
-forge-core-eventlog = { path = "../forge-core-eventlog" }

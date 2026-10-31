@@ -1,8 +1,0 @@
-[package]
-name = "forge-contract-validator"
-version.workspace = true
-edition.workspace = true
-
-[dependencies]
-forge-core-cli = { path = "../forge-core-cli" }
-yaml_serde.workspace = true

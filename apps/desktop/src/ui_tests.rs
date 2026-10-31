@@ -1,0 +1,1554 @@
+use super::*;
+use core::prelude::v1::test;
+use serde_json::json;
+
+#[gpui_kit::test]
+fn independent_panes_update_together_without_invalidating_siblings(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+    let work = store.create(dir.path(), "Independent views").unwrap();
+    store
+        .update_session(&work.id, |session| {
+            session.draft = "Rascunho preservado".into();
+            Ok(())
+        })
+        .unwrap();
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    cx.update(gpui_kit::init);
+    let mut view = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let forge = cx.new(|cx| Forge::new(dir.path().into(), store.clone(), runtime, window, cx));
+        view = Some(forge.clone());
+        gpui_kit::base::Root::new(forge, window, cx)
+    });
+    let view = view.unwrap();
+    visual.simulate_resize(size(px(1920.), px(1080.)));
+    visual.update(|window, cx| {
+        view.update(cx, |app, cx| {
+            app.ready = true;
+            app.busy = true;
+            for (i, rect) in [
+                [0., 0., 0.48, 0.48],
+                [0.51, 0., 0.48, 0.48],
+                [0., 0.51, 0.48, 0.48],
+                [0.51, 0.51, 0.48, 0.48],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                app.layout.panes[i].hidden = false;
+                app.layout.panes[i].rect = rect;
+            }
+            app.input.update(cx, |input, cx| {
+                input.set_value("Rascunho preservado", window, cx)
+            });
+            app.result().update(cx, |result, cx| {
+                result.preview = preview::Preview::text("Live text".into(), "Initial".into());
+                cx.notify();
+            });
+            app.publish(cx);
+            cx.notify();
+        })
+    });
+    let settle = |visual: &mut VisualTestContext| {
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.run_until_parked();
+    };
+    let counts = |visual: &mut VisualTestContext| {
+        visual.update(|_, cx| {
+            let panes = view.read(cx).panes.as_ref().unwrap();
+            [
+                panes.conversation.read(cx).renders,
+                panes.result.read(cx).renders,
+                panes.creations.read(cx).renders,
+                panes.agreement.read(cx).renders,
+            ]
+        })
+    };
+    settle(visual);
+    let initial = counts(visual);
+    assert!(
+        initial.iter().all(|n| *n > 0),
+        "All four views must actually render"
+    );
+    // Each update is routed through its production owner. Observe actual Render calls.
+    for pane in 0..4 {
+        let before = counts(visual);
+        visual.update(|_, cx| view.update(cx, |app, cx| {
+            match pane {
+                0 => app.protocol_event(json!({"method":"item/agentMessage/delta","params":{"itemId":"stream","delta":"More text "}})),
+                1 => app.result().update(cx, |result, cx| { result.preview.content = preview::Content::Text("Changed preview".into()); cx.notify(); }),
+                2 => { store.create(dir.path(), "Another creation").unwrap(); app.refresh(); },
+                3 => { app.work.as_mut().unwrap().done_when.push("Visible criterion".into()); },
+                _ => unreachable!(),
+            }
+            app.publish(cx);
+        }));
+        settle(visual);
+        let after = counts(visual);
+        for sibling in 0..4 {
+            if sibling == pane {
+                assert!(
+                    after[sibling] > before[sibling],
+                    "Pane {pane} did not render"
+                );
+            } else {
+                assert_eq!(
+                    after[sibling], before[sibling],
+                    "Updating {pane} rebuilt unrelated pane {sibling}"
+                );
+            }
+        }
+    }
+    // Interleave a stream, a preview, a changing agreement and a growing creation list.
+    for tick in 0..12 {
+        visual.update(|_, cx| view.update(cx, |app, cx| {
+            app.protocol_event(json!({"method":"item/agentMessage/delta","params":{"itemId":"stream","delta":format!("{tick} ")}}));
+            app.result().update(cx, |result, cx| { result.preview.content = preview::Content::Text(format!("Preview {tick}")); cx.notify(); });
+            store.create(dir.path(), &format!("Creation {tick}")).unwrap();
+            app.refresh();
+            app.work.as_mut().unwrap().done_when = vec![format!("Criterion {tick}")];
+            app.publish(cx);
+        }));
+        settle(visual);
+    }
+    visual.update(|_, cx| {
+        let app = view.read(cx);
+        let panes = app.panes.as_ref().unwrap();
+        assert!(panes.conversation.read(cx).messages.last().unwrap().text.ends_with("11 "));
+        assert!(matches!(&panes.result.read(cx).preview.content, preview::Content::Text(t) if t == "Preview 11"));
+        assert_eq!(panes.creations.read(cx).works.len(), 14);
+        assert_eq!(panes.agreement.read(cx).work.as_ref().unwrap().done_when, ["Criterion 11"]);
+        assert_eq!(panes.conversation.read(cx).input.read(cx).value().as_str(), "Rascunho preservado");
+        assert_eq!(store.session(&work.id).unwrap().draft, "Rascunho preservado");
+        assert!(app.busy);
+    });
+    visual.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.layout.panes[0].rect[2] -= 0.05;
+            app.layout.raise(0);
+            cx.notify();
+        })
+    });
+    settle(visual);
+    let label = visual.debug_bounds("open-folder-label").unwrap();
+    let creation_pane = visual.debug_bounds("pane-2").unwrap();
+    assert!(label.size.width > px(60.) && label.left() > creation_pane.left());
+    assert!(
+        (label.center().x - creation_pane.center().x).abs() < px(3.),
+        "Static control label lost its centered layout: {label:?}"
+    );
+    visual.update(|window, _| window.remove_window());
+}
+
+#[gpui_kit::test]
+fn composer_keyboard_sends_once_and_respects_pending_interactions(cx: &mut TestAppContext) {
+    // Windows emits control keys without text; simulated IME would also insert \n/\t.
+    let press = |visual: &mut VisualTestContext, keys: &str| {
+        for key in keys.split_whitespace() {
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            let keystroke = Keystroke::parse(key).unwrap();
+            visual.simulate_event(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            visual.simulate_event(KeyUpEvent { keystroke });
+        }
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+    let work = store.create(dir.path(), "Keyboard journey").unwrap();
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    cx.update(gpui_kit::init);
+    let mut view = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let forge = cx.new(|cx| Forge::new(dir.path().into(), store.clone(), runtime, window, cx));
+        view = Some(forge.clone());
+        gpui_kit::base::Root::new(forge, window, cx)
+    });
+    let view = view.unwrap();
+    let (tx, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+    visual.simulate_resize(size(px(1600.), px(1000.)));
+    visual.update(|window, cx| {
+        view.update(cx, |this, cx| {
+            this.ready = true;
+            this.commands = Some(tx);
+            this.input.update(cx, |input, cx| {
+                input.set_value("Primeira linha", window, cx)
+            });
+            this.input.focus_handle(cx).focus(window, cx);
+            cx.notify();
+        })
+    });
+    visual.run_until_parked();
+    press(visual, "end shift-enter");
+    visual.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).input.read(cx).value().as_ref(),
+            "Primeira linha\n"
+        )
+    });
+    visual.simulate_input("Segunda linha");
+    visual.run_until_parked();
+    assert!(
+        incoming.try_recv().is_err(),
+        "A newline must not submit the message"
+    );
+    assert_eq!(
+        store.session(&work.id).unwrap().draft,
+        "Primeira linha\nSegunda linha"
+    );
+    press(visual, "enter enter");
+    visual.run_until_parked();
+    let Command::Send { text, .. } = incoming.try_recv().expect("Enter sends the message") else {
+        panic!("Unexpected command");
+    };
+    assert_eq!(text, "Primeira linha\nSegunda linha");
+    assert!(
+        incoming.try_recv().is_err(),
+        "Repeated Enter cannot send while busy"
+    );
+    visual.update(|window, cx| {
+        view.update(cx, |this, cx| {
+            this.protocol_event(json!({"method":"item/completed","params":{"item":{
+                "type":"agentMessage","id":"async-choice","delivery":"async",
+                "text":"Qual tom? Acolhedor ou Festivo?",
+                "questions":[{"title":"Qual tom?","options":["Acolhedor","Festivo"]}]
+            }}}));
+            assert!(this.busy && this.reply_requested);
+            this.input
+                .update(cx, |input, cx| input.set_value("Acolhedor", window, cx));
+            this.input.focus_handle(cx).focus(window, cx);
+            cx.notify();
+        })
+    });
+    visual.run_until_parked();
+    press(visual, "enter enter");
+    visual.run_until_parked();
+    let Command::Send { text, .. } = incoming
+        .try_recv()
+        .expect("Async question accepts a reply during the turn")
+    else {
+        panic!("Unexpected command")
+    };
+    assert_eq!(text, "Acolhedor");
+    assert!(
+        incoming.try_recv().is_err(),
+        "Async reply must not duplicate on repeated Enter"
+    );
+    visual.update(|_, cx| assert!(!view.read(cx).reply_requested));
+    visual.update(|window, cx| view.update(cx, |this, cx| {
+        this.busy = false;
+        this.question.push_back(("q".into(), questions::parse(&json!({"threadId":"t","turnId":"u","questions":[{"id":"style","header":"Estilo","question":"Qual estilo?","options":null}]})).unwrap()));
+        this.input.update(cx, |input, cx| input.set_value("Ainda tenho uma resposta pendente", window, cx));
+        this.input.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }));
+    visual.run_until_parked();
+    press(visual, "enter");
+    visual.run_until_parked();
+    assert!(
+        incoming.try_recv().is_err(),
+        "Keyboard must respect the pending question, like the button"
+    );
+    visual.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.question.clear();
+            this.importing = Some(work.id.clone());
+            cx.notify();
+        })
+    });
+    press(visual, "enter");
+    visual.run_until_parked();
+    assert!(
+        incoming.try_recv().is_err(),
+        "Keyboard cannot overtake a reference import"
+    );
+    visual.update(|window, cx| {
+        view.update(cx, |this, cx| {
+            this.importing = None;
+            this.input
+                .update(cx, |input, cx| input.set_value("Pelo botão", window, cx));
+            this.input.focus_handle(cx).focus(window, cx);
+            cx.notify();
+        })
+    });
+    visual.run_until_parked();
+    press(visual, "tab tab enter");
+    visual.run_until_parked();
+    let Command::Send { text, .. } = incoming.try_recv().expect("Tab reaches the send button")
+    else {
+        panic!("Unexpected command");
+    };
+    assert_eq!(text, "Pelo botão");
+    assert!(incoming.try_recv().is_err());
+}
+
+#[gpui_kit::test]
+fn embedded_history_image_renders_and_opens_without_http(cx: &mut TestAppContext) {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        2,
+        3,
+        image::Rgba([230, 30, 10, 255]),
+    ))
+    .write_to(&mut bytes, image::ImageFormat::Png)
+    .unwrap();
+    let reference = format!(
+        "data:image/png,{}",
+        percent_encoding::percent_encode(bytes.get_ref(), percent_encoding::NON_ALPHANUMERIC)
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+    store.create(dir.path(), "Inline image").unwrap();
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    cx.update(gpui_kit::init);
+    let mut view = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let forge = cx.new(|cx| Forge::new(dir.path().into(), store, runtime, window, cx));
+        view = Some(forge.clone());
+        gpui_kit::base::Root::new(forge, window, cx)
+    });
+    let view = view.unwrap();
+    visual.simulate_resize(size(px(1600.), px(1000.)));
+    visual.update(|_, cx| view.update(cx, |this, cx| {
+        this.messages = forge_desktop::history::messages_from_turns(&[json!({
+            "status":"completed", "items":[{"type":"userMessage", "id":"inline-reference", "content":[{"type":"image","url":reference}]}]
+        })]).unwrap();
+        this.open_reference(&reference, cx);
+    }));
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        matches!(
+            media::conversation_image(&reference),
+            ImageSource::Custom(_)
+        ),
+        "Embedded image was routed to HTTP"
+    );
+    let source: Arc<str> = reference.clone().into();
+    visual.update(|_, cx| {
+        let _ = cx.fetch_asset::<media::EmbeddedImage>(&source);
+    });
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        let image = cx
+            .fetch_asset::<media::EmbeddedImage>(&source)
+            .expect("Image decode completed")
+            .unwrap();
+        assert_eq!(image.size(0), size(DevicePixels(2), DevicePixels(3)));
+        assert_eq!(&image.as_bytes(0).unwrap()[..4], &[10, 30, 230, 255]);
+        assert_eq!(
+            image.id,
+            cx.fetch_asset::<media::EmbeddedImage>(&source)
+                .unwrap()
+                .unwrap()
+                .id,
+            "Repaint reuses the decoded asset"
+        );
+        let preview = view.read(cx);
+        assert_eq!(preview.preview(cx).title, "Imagem da conversa");
+        assert!(matches!(
+            preview.preview(cx).content,
+            preview::Content::Image(_)
+        ));
+        assert!(preview.preview(cx).browser.is_none());
+    });
+    assert!(media::embedded_image("data:text/html,<script>bad</script>").is_err());
+    assert!(media::embedded_image("data:image/png;base64,invalid%%").is_err());
+    visual.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.open_reference("data:image/png;base64,invalid%%", cx)
+        })
+    });
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        assert!(matches!(
+            view.read(cx).preview(cx).content,
+            preview::Content::Error(_)
+        ))
+    });
+}
+
+#[gpui_kit::test]
+fn long_conversation_keeps_tail_and_can_scroll_back(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+    store.create(dir.path(), "Long conversation").unwrap();
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    cx.update(gpui_kit::init);
+    let mut view = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let forge = cx.new(|cx| Forge::new(dir.path().into(), store, runtime, window, cx));
+        view = Some(forge.clone());
+        gpui_kit::base::Root::new(forge, window, cx)
+    });
+    let view = view.unwrap();
+    visual.simulate_resize(size(px(1600.), px(1000.)));
+    visual.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.ready = true;
+            this.messages = (0..2000)
+                .map(|i| Message {
+                    id: format!("m{i}"),
+                    role: "agent",
+                    text: format!("Message **{i}**: a creation being revised."),
+                    incomplete: false,
+                    images: vec![],
+                })
+                .collect();
+            cx.notify();
+        })
+    });
+    visual.run_until_parked();
+    let start = std::time::Instant::now();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    eprintln!("2,000-message headless layout: {:?}", start.elapsed());
+    assert!(
+        visual.debug_bounds("message-1999").is_some(),
+        "Newest message is readable"
+    );
+    assert!(
+        visual.debug_bounds("message-0").is_none(),
+        "Old history is outside the rendered viewport"
+    );
+    visual.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.scroll.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        })
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        visual.debug_bounds("message-0").is_some(),
+        "Old history can still be read"
+    );
+    visual.update(|_,cx| view.update(cx, |this,cx| {
+        this.protocol_event(json!({"method":"item/agentMessage/delta","params":{"itemId":"m1999","delta":"More text streamed at the end."}}));
+        cx.notify();
+    }));
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        visual.debug_bounds("message-0").is_some(),
+        "Streaming must not pull the reader away from old history"
+    );
+    visual.update(|window, _| window.remove_window());
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "Focused native history/import timing; requires a fresh FORGE_PERF_DIR and no host"]
+fn native_history_and_import_keep_input_responsive() -> Result<()> {
+    use std::{io::Write, time::Instant};
+    let output = PathBuf::from(
+        std::env::var_os("FORGE_PERF_DIR")
+            .ok_or_else(|| anyhow::anyhow!("FORGE_PERF_DIR is required"))?,
+    );
+    anyhow::ensure!(
+        output.is_absolute() && !output.exists(),
+        "Use a fresh absolute fixture directory"
+    );
+    let data = output.join("profile");
+    let project = output.join("project");
+    std::fs::create_dir_all(&data)?;
+    std::fs::create_dir_all(&project)?;
+    let source = project.join("large-reference.bin");
+    let chunk: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+    let mut file = std::fs::File::create(&source)?;
+    for _ in 0..64 {
+        file.write_all(&chunk)?;
+    }
+    file.sync_all()?;
+    drop(file);
+    let reference = project.join("reference.png");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("design/materials/mare-glass.png"),
+        &reference,
+    )?;
+    let start = Instant::now();
+    let store = Arc::new(Store::open(&data.join("state.db"))?);
+    let work = store.create(&project, "Native responsiveness")?;
+    let runtime = Arc::new(tokio::runtime::Runtime::new()?);
+    let outcome = Arc::new(std::sync::Mutex::new(Err::<(), String>(
+        "Native check did not finish".into(),
+    )));
+    let observed = outcome.clone();
+    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
+        gpui_kit::init(cx);
+        let (handle, view) = gpui_kit::open_window(WindowOptions {
+            show: false, focus: false,
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1600.), px(1000.))))),
+            ..Default::default()
+        }, cx, |window, cx| cx.new(|cx| Forge::new(data, store.clone(), runtime, window, cx))).unwrap();
+        handle.update(cx, |_, window, cx| {
+            window.resize(size(px(1600.), px(1000.)));
+            window.bounds_changed(cx);
+            window.draw(cx).clear(cx);
+        }).unwrap();
+        let first_draw_ms = start.elapsed().as_secs_f64() * 1000.;
+        view.update(cx, |this, cx| {
+            this.ready = true;
+            this.messages = (0..2000).map(|i| Message {
+                id: format!("m{i}"), role: "agent",
+                text: format!("Mensagem **{i}**: uma criação sendo revisada."), incomplete: false,
+                images: if i % 50 == 0 { vec![reference.to_string_lossy().into_owned()] } else { vec![] },
+            }).collect();
+            this.scroll.reset(2000);
+            cx.notify();
+        });
+        cx.spawn(async move |cx| {
+            let check = async {
+                let mut history_draw_ms = Vec::new();
+                for (index, name) in [(0, "top"), (1000, "middle"), (1999, "tail")] {
+                    let frame = Instant::now();
+                    handle.update(cx, |_, window, cx| {
+                        view.update(cx, |this, cx| {
+                            this.scroll.scroll_to(ListOffset { item_ix: index, offset_in_item: px(0.) });
+                            cx.notify();
+                        });
+                        window.draw(cx).clear(cx);
+                    }).map_err(|e| e.to_string())?;
+                    history_draw_ms.push(frame.elapsed().as_secs_f64() * 1000.);
+                    cx.background_executor().timer(Duration::from_millis(250)).await;
+                    handle.update(cx, |_, window, cx| -> Result<()> {
+                        window.draw(cx).clear(cx);
+                        let pixels = window.render_to_image()?;
+                        anyhow::ensure!(pixels.width() >= 1600 && pixels.height() >= 1000, "Native viewport is too small for a representative measurement");
+                        pixels.save(output.join(format!("history-{name}.png")))?;
+                        Ok(())
+                    }).map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+                }
+                handle.update(cx, |_, window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.input.update(cx, |input, cx| input.set_value("Rascunho ", window, cx));
+                        this.input.focus_handle(cx).focus(window, cx);
+                    });
+                    window.draw(cx).clear(cx);
+                    window.dispatch_keystroke(Keystroke::parse("end").unwrap(), cx);
+                }).map_err(|e| e.to_string())?;
+                let importing = Instant::now();
+                handle.update(cx, |_, window, cx| view.update(cx, |this, cx| this.attach_paths(&work.id, std::slice::from_ref(&source), window, cx))).map_err(|e| e.to_string())?;
+                let attach_dispatch_ms = importing.elapsed().as_secs_f64() * 1000.;
+                let mut input_draw_ms = Vec::new();
+                let mut typed_during_import = false;
+                loop {
+                    let pending = view.read_with(cx, |this, _| this.importing.is_some());
+                    if !pending { break; }
+                    if importing.elapsed() > Duration::from_secs(30) { return Err("Reference import did not finish within 30 seconds".into()); }
+                    let frame = Instant::now();
+                    let typed = handle.update(cx, |_, window, cx| {
+                        let pending = view.read(cx).importing.is_some();
+                        let handled = window.dispatch_keystroke(Keystroke::parse("x").unwrap(), cx);
+                        window.draw(cx).clear(cx);
+                        pending && handled
+                    }).map_err(|e| e.to_string())?;
+                    typed_during_import |= typed;
+                    input_draw_ms.push(frame.elapsed().as_secs_f64() * 1000.);
+                    cx.background_executor().timer(Duration::from_millis(100)).await;
+                }
+                let import_ms = importing.elapsed().as_secs_f64() * 1000.;
+                if let Some(error) = view.read_with(cx, |this, _| this.error.clone()) { return Err(error); }
+                let session = store.session(&work.id).map_err(|e| e.to_string())?;
+                let expected = format!("Rascunho {}", "x".repeat(input_draw_ms.len()));
+                if !typed_during_import || input_draw_ms.is_empty() || session.draft != expected {
+                    return Err(format!("Typing during import was not preserved: {:?}", session.draft));
+                }
+                if session.attachments.len() != 1 || std::fs::metadata(&session.attachments[0]).map_err(|e| e.to_string())?.len() != 64 * 1024 * 1024 {
+                    return Err("Large reference was not fully imported".into());
+                }
+                let metrics = json!({
+                    "scope":"One unoptimized test-binary native Windows run on an SSD fixture; draw timings are UI dispatch/CPU draw, not GPU presentation. First draw excludes executable loading and model startup. File is a generated warm 64 MiB reference.",
+                    "messages":2000, "images":40, "first_draw_ms":first_draw_ms,
+                    "history_draw_ms":history_draw_ms, "attach_dispatch_ms":attach_dispatch_ms,
+                    "input_draw_ms":input_draw_ms, "import_ms":import_ms,
+                    "typed_during_import":typed_during_import, "draft_preserved":true, "reference_bytes":64 * 1024 * 1024,
+                });
+                std::fs::write(output.join("metrics.json"), serde_json::to_vec_pretty(&metrics).unwrap()).map_err(|e| e.to_string())?;
+                eprintln!("{metrics}");
+                Ok(())
+            }.await;
+            *outcome.lock().unwrap() = check;
+            cx.update(|cx| cx.quit());
+        }).detach();
+    });
+    observed
+        .lock()
+        .unwrap()
+        .clone()
+        .map_err(|e| anyhow::anyhow!(e))
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "Focused native WebView2 integration in an unfocused hidden window"]
+fn native_preview_renders_assets_refreshes_and_hides() {
+    configure_native_renderer();
+    let result = Arc::new(std::sync::Mutex::new(Err::<(), String>(
+        "Test did not finish".into(),
+    )));
+    let observed = result.clone();
+    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
+        gpui_kit::init(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let html = project.join("index.html");
+        let css = project.join("style.css");
+        std::fs::write(&css, "h1 { color: rgb(12, 34, 56); }").unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+        store.create(&project, "Preview integration").unwrap();
+        let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let (handle, view) = gpui_kit::open_window(WindowOptions {
+            show: false, focus: false,
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.),px(0.)),size(px(1600.),px(1000.))))),
+            ..Default::default()
+        }, cx, |window,cx| cx.new(|cx| Forge::new(dir.path().into(),store,runtime,window,cx))).unwrap();
+        handle.update(cx, |_, window, cx| {
+            window.resize(size(px(1600.), px(1000.)));
+            window.bounds_changed(cx);
+        }).unwrap();
+        view.update(cx, |this,cx| { this.busy = true; this.follow_preview(cx); });
+        std::fs::write(&html, "<!doctype html><link rel='stylesheet' href='style.css'><h1>First</h1><script>document.title='Running'</script>").unwrap();
+        cx.spawn(async move |cx| {
+            let check = async {
+                for expected in ["First", "Revised"] {
+                    if expected == "Revised" {
+                        std::fs::write(&html, "<!doctype html><link rel='stylesheet' href='style.css'><h1>Revised</h1><script>document.title='Running'</script>").map_err(|e| e.to_string())?;
+                    }
+                    let deadline = std::time::Instant::now() + Duration::from_secs(25);
+                    let mut verified = false;
+                    let mut last = String::new();
+                    while std::time::Instant::now() < deadline {
+                        let (tx, rx) = mpsc::channel();
+                        handle.update(cx, |_,window,cx| {
+                            window.draw(cx).clear(cx);
+                            view.update(cx, |this,cx| {
+                                this.protocol_event(json!({"method":"item/agentMessage/delta","params":{"itemId":"preview-stream","delta":"Working "}}));
+                                this.work.as_mut().unwrap().done_when = vec![format!("Preview shows {expected}")];
+                                this.follow_preview(cx);
+                                if let preview::Content::Error(message) = &this.preview(cx).content { panic!("{message}"); }
+                                if let Some(browser) = &this.preview(cx).browser {
+                                    browser.read(cx).evaluate_script_with_callback(
+                                        "({url:location.href,body:document.body?.innerText,text:document.querySelector('h1')?.textContent,color:document.querySelector('h1') && getComputedStyle(document.querySelector('h1')).color,title:document.title,width:innerWidth,height:innerHeight})",
+                                        move |value| { let _ = tx.send(value); }
+                                    ).unwrap();
+                                }
+                            });
+                        }).map_err(|e| e.to_string())?;
+                        cx.background_executor().timer(Duration::from_millis(150)).await;
+                        if let Ok(value) = rx.try_recv() {
+                            last = value.clone();
+                            let parsed: serde_json::Value = serde_json::from_str(&value).map_err(|e|e.to_string())?;
+                            if parsed["text"] == expected && parsed["color"] == "rgb(12, 34, 56)" && parsed["title"] == "Running" && parsed["width"].as_u64().unwrap_or_default() > 100 && parsed["height"].as_u64().unwrap_or_default() > 100 {
+                                verified = true; break;
+                            }
+                        }
+                    }
+                    if !verified { return Err(format!("Browser failed to render {expected} with relative CSS and JavaScript: {last}")); }
+                    eprintln!("Native preview {expected}: {last}");
+                    handle.update(cx, |_, window, cx| -> Result<(), String> {
+                        let forge = view.read(cx);
+                        assert!(forge.busy, "Preview must update before turn completion");
+                        assert!(forge.work.as_ref().unwrap().delivery.is_none(), "No delivery required for live preview");
+                        let panes = forge.panes.as_ref().unwrap();
+                        assert!(!panes.conversation.read(cx).messages.is_empty(), "Conversation stream stalled during HTML refresh");
+                        assert_eq!(panes.agreement.read(cx).work.as_ref().unwrap().done_when, [format!("Preview shows {expected}")]);
+                        let browser = forge.preview(cx).browser.as_ref().unwrap().read(cx);
+                        let bounds = browser.bounds();
+                        let viewport = window.viewport_size();
+                        if bounds.left() < px(0.) || bounds.top() < px(0.)
+                            || bounds.right() > viewport.width || bounds.bottom() > viewport.height
+                            || bounds.size.width < px(400.) || bounds.size.height < px(400.) {
+                            return Err(format!("Preview outside its visible workspace: {bounds:?}, viewport={viewport:?}"));
+                        }
+                        {
+                            use windows::Win32::{Foundation::HWND,Graphics::Gdi::*};
+                            use wry::WebViewExtWindows;
+                            unsafe {
+                                let mut child = HWND::default();
+                                browser.controller().ParentWindow(&mut child).map_err(|e|e.to_string())?;
+                                let region = CreateRectRgn(0,0,0,0);
+                                GetWindowRgn(child,region);
+                                let scale = window.scale_factor();
+                                let covered = PtInRegion(region, ((f32::from(bounds.size.width)-10.)*scale) as i32,
+                                    ((f32::from(bounds.size.height)-10.)*scale) as i32).as_bool();
+                                let _ = DeleteObject(region.into());
+                                if covered { return Err("Native browser covers the resize handle".into()); }
+                            }
+                        }
+                        eprintln!("Preview bounds: {bounds:?}; native: {:?}", browser.raw().bounds());
+                        Ok(())
+                    }).map_err(|e| e.to_string())??;
+                }
+                let original = view.read_with(cx, |this,_| this.layout.panes[0]);
+                handle.update(cx, |_,_,cx| {
+                    view.update(cx, |this,cx| {
+                        this.layout.panes[0].rect = this.layout.panes[1].rect;
+                        this.layout.raise(0);
+                        cx.notify();
+                    });
+                }).map_err(|e|e.to_string())?;
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                handle.update(cx, |_,window,cx| -> Result<(),String> {
+                    window.draw(cx).clear(cx);
+                    {
+                        use windows::Win32::{Foundation::{HWND,RECT}, Graphics::Gdi::*};
+                        use wry::WebViewExtWindows;
+                        let browser = view.read(cx).preview(cx).browser.as_ref().unwrap().read(cx);
+                        unsafe {
+                            let mut child = HWND::default();
+                            browser.controller().ParentWindow(&mut child).map_err(|e|e.to_string())?;
+                            let region = CreateRectRgn(0,0,0,0);
+                            let kind = GetWindowRgn(child,region);
+                            let mut rect = RECT::default();
+                            GetRgnBox(region,&mut rect);
+                            let _ = DeleteObject(region.into());
+                            if kind != NULLREGION { return Err(format!("Floating conversation did not cover native browser: {rect:?}")); }
+                        }
+                    }
+                    view.update(cx, |this,cx| { this.layout.panes[0] = original; cx.notify(); });
+                    Ok(())
+                }).map_err(|e|e.to_string())??;
+                for hidden in [true, false] {
+                    view.update(cx, |this,cx| {
+                        if hidden { this.layout.panes[1].hidden = true; cx.notify(); }
+                        else { this.show_pane(1, cx); }
+                    });
+                    cx.background_executor().timer(Duration::from_millis(100)).await;
+                    let visible = handle.update(cx, |_,window,cx| {
+                        window.draw(cx).clear(cx);
+                        view.read(cx).preview(cx).browser.as_ref().unwrap().read(cx).visible()
+                    }).map_err(|e|e.to_string())?;
+                    if visible == hidden { return Err(format!("Browser visibility did not follow pane: hidden={hidden}")); }
+                }
+                handle.update(cx, |_, window, cx| {
+                    window.resize(size(px(1600.),px(1000.)));
+                    view.update(cx, |this,cx| { this.layout.maximized = Some(1); cx.notify(); });
+                }).map_err(|e|e.to_string())?;
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+                handle.update(cx, |_, window, cx| {
+                    window.bounds_changed(cx);
+                    window.draw(cx).clear(cx);
+                    let screen = window.viewport_size();
+                    let scale = (f32::from(screen.width) / 1700.).clamp(1.,1.35);
+                    let frame_w = (f32::from(screen.width)-40.*scale).max(320.).min(1720.*scale);
+                    let frame_h = (f32::from(screen.height)-40.*scale).max(360.).min(1000.*scale);
+                    let position = point(px((f32::from(screen.width)-frame_w)/2.+47.*scale), px((f32::from(screen.height)+frame_h)/2.-43.*scale-f32::from(window.rem_size())*0.75));
+                    window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }),cx);
+                    window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position, click_count: 1, ..Default::default() }),cx);
+                    window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position, click_count: 1, ..Default::default() }),cx);
+                }).map_err(|e|e.to_string())?;
+                cx.background_executor().timer(Duration::from_millis(200)).await;
+                for open in [true,false] {
+                    if !open {
+                        handle.update(cx, |_,window,cx| { window.dispatch_keystroke(Keystroke::parse("escape").unwrap(),cx); }).map_err(|e|e.to_string())?;
+                        cx.background_executor().timer(Duration::from_millis(100)).await;
+                    }
+                    handle.update(cx, |_,window,cx| -> Result<(),String> {
+                        window.draw(cx).clear(cx);
+                        use windows::Win32::{Foundation::HWND,Graphics::Gdi::*};
+                        use wry::WebViewExtWindows;
+                        let browser = view.read(cx).preview(cx).browser.as_ref().unwrap().read(cx);
+                        unsafe {
+                            let mut child = HWND::default();
+                            browser.controller().ParentWindow(&mut child).map_err(|e|e.to_string())?;
+                            let region = CreateRectRgn(0,0,0,0);
+                            let kind = GetWindowRgn(child,region);
+                            let bounds = browser.bounds();
+                            let scale = window.scale_factor();
+                            let under_menu = PtInRegion(region, ((160.-f32::from(bounds.origin.x))*scale) as i32, ((650.-f32::from(bounds.origin.y))*scale) as i32).as_bool();
+                            let _ = DeleteObject(region.into());
+                            if kind != COMPLEXREGION { return Err(format!("Browser region did not follow appearance menu: open={open}, region={kind:?}")); }
+                            if under_menu == open { return Err(format!("Browser still covers the menu's visible position: open={open}")); }
+                        }
+                        Ok(())
+                    }).map_err(|e|e.to_string())??;
+                }
+                Ok(())
+            }.await;
+            *result.lock().unwrap() = check;
+            let _ = handle.update(cx, |_,window,cx| {
+                view.update(cx, |this,cx| this.result().update(cx, |result, _| result.preview = preview::Preview::default()));
+                window.remove_window();
+            });
+            drop(dir);
+            cx.update(|cx| cx.quit());
+        }).detach();
+    });
+    observed.lock().unwrap().as_ref().unwrap();
+}
+
+#[test]
+#[cfg(windows)]
+fn markdown_windows_drive_links_open_the_same_file_as_delivery_paths() {
+    let root = Path::new("D:/project");
+    assert_eq!(
+        local_artifact_path(root, "/C:/files/convite.txt"),
+        PathBuf::from("C:/files/convite.txt")
+    );
+    assert_eq!(
+        local_artifact_path(root, "convite.txt"),
+        root.join("convite.txt")
+    );
+}
+
+fn with_forge(
+    cx: &mut TestAppContext,
+    check: impl FnOnce(&mut Forge, &mut Window, &mut Context<Forge>),
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+    store.create(dir.path(), "Test work").unwrap();
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    cx.update(gpui_kit::init);
+    let (window, view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Forge::new(dir.path().into(), store, runtime, window, cx))
+            })
+        })
+        .unwrap();
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |this, cx| check(this, window, cx))
+    })
+    .unwrap();
+    cx.update_window(window, |_, window, _cx| window.remove_window())
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn long_permission_keeps_decisions_and_composer_visible(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+    store.create(dir.path(), "Permission layout").unwrap();
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    cx.update(gpui_kit::init);
+    let mut view = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let forge = cx.new(|cx| Forge::new(dir.path().into(), store, runtime, window, cx));
+        view = Some(forge.clone());
+        gpui_kit::base::Root::new(forge, window, cx)
+    });
+    let view = view.unwrap();
+    let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    visual.update(|_, cx| {
+        view.update(cx, |this, _| {
+            this.ready = true;
+            this.busy = true;
+            this.commands = Some(tx);
+        })
+    });
+    for dimensions in [(1600., 1000.), (1280., 850.)] {
+        visual.simulate_resize(size(px(dimensions.0), px(dimensions.1)));
+        for (selector, allow) in [("permission-allow", true), ("permission-deny", false)] {
+            visual.update(|_, cx| {
+                view.update(cx, |this, cx| {
+                    this.permission.push_back((
+                        selector.into(),
+                        format!(
+                            "Criar o convite nesta pasta.\n\n```powershell\n{}\n```",
+                            "Write-Output 'A long command with file contents and validation'\n"
+                                .repeat(200)
+                        ),
+                    ));
+                    cx.notify();
+                })
+            });
+            visual.run_until_parked();
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            let pane = visual.debug_bounds("pane-0").unwrap();
+            let detail = visual.debug_bounds("permission-detail-scroll").unwrap();
+            let composer = visual.debug_bounds("composer").unwrap();
+            assert!(detail.size.height <= px(160.));
+            for name in ["permission-allow", "permission-deny"] {
+                let button = visual.debug_bounds(name).unwrap();
+                assert!(button.top() >= detail.bottom());
+                assert!(button.bottom() <= composer.top());
+                assert!(button.left() >= pane.left() && button.right() <= pane.right());
+            }
+            assert!(composer.bottom() < pane.bottom());
+            let decision_button = visual.debug_bounds(selector).unwrap().center();
+            visual.simulate_click(decision_button, Modifiers::default());
+            let Command::Permission { id, allow: actual } = commands
+                .try_recv()
+                .expect("Visible decision button sends a command")
+            else {
+                panic!("Unexpected command")
+            };
+            assert_eq!(id, selector);
+            assert_eq!(actual, allow);
+            assert!(commands.try_recv().is_err());
+            visual.update(|_, cx| {
+                view.update(cx, |this, cx| {
+                    assert_eq!(
+                        this.permission.len(),
+                        1,
+                        "Only host acknowledgment removes the request"
+                    );
+                    this.protocol_event(
+                        json!({"method":"forge/permissionResolved","params":{"id":id}}),
+                    );
+                    cx.notify();
+                })
+            });
+        }
+    }
+    visual.update(|window, _| window.remove_window());
+}
+
+#[gpui_kit::test]
+fn concurrent_interactions_remain_available_until_their_own_resolution(cx: &mut TestAppContext) {
+    with_forge(cx, |this, _, _| {
+        for id in ["1", "2"] {
+            this.protocol_event(json!({"method":"forge/permission","params":{"id":id,"request":{"command":"example"}}}));
+            this.protocol_event(json!({"method":"forge/questions","params":{"id":id,"questions":{"threadId":"t","turnId":"r","questions":[{"id":"q","header":"Choice","question":"Which?","options":null}]}}}));
+        }
+        assert_eq!(this.permission.len(), 2);
+        assert_eq!(this.question.len(), 2);
+        this.protocol_event(json!({"method":"forge/permissionResolved","params":{"id":"1"}}));
+        this.protocol_event(json!({"method":"forge/questionsResolved","params":{"id":"1"}}));
+        assert_eq!(this.permission.front().unwrap().0, "2");
+        assert_eq!(this.question.front().unwrap().0, "2");
+        this.protocol_event(json!({"method":"forge/questionsResolved","params":{"id":"1"}}));
+        assert_eq!(this.question.len(), 1);
+    });
+}
+
+#[gpui_kit::test]
+fn host_failure_guidance_preserves_uncertain_send_and_never_resubmits(cx: &mut TestAppContext) {
+    with_forge(cx, |this, _, _| {
+        let id = this.work.as_ref().unwrap().id.clone();
+        this.store
+            .update_session(&id, |s| {
+                s.pending = Some("Original request".into());
+                Ok(())
+            })
+            .unwrap();
+        let (sender, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+        this.commands = Some(sender);
+        this.ready = true;
+        this.busy = true;
+        this.protocol_event(json!({"method":"error","params":{"willRetry":true,"error":{"message":"retrying","codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":503}}}}}));
+        assert!(this.busy);
+        assert!(this.error.is_none());
+        assert!(this.status.contains("não é necessário reenviar"));
+        this.protocol_event(json!({"method":"turn/completed","params":{"turn":{"status":"failed","error":{"message":"limit","codexErrorInfo":"usageLimitExceeded"}}}}));
+        assert!(!this.busy);
+        assert!(this.error.as_ref().unwrap().contains("limite de uso"));
+        let reason = this.error.clone();
+        this.protocol_event(json!({"method":"forge/disconnected"}));
+        assert_eq!(
+            this.error, reason,
+            "Disconnect must not hide the actionable cause"
+        );
+        assert_eq!(
+            this.store.session(&id).unwrap().pending.as_deref(),
+            Some("Original request")
+        );
+        assert!(
+            incoming.try_recv().is_err(),
+            "Guidance is not an automatic resend"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn cancel_before_connection_does_not_send_later_or_discard_draft(cx: &mut TestAppContext) {
+    with_forge(cx, |this, window, cx| {
+        this.input.update(cx, |input, cx| {
+            input.set_value("Keep this idea", window, cx)
+        });
+        this.queued = Some("Keep this idea".into());
+        this.busy = true;
+        this.interrupt();
+        assert!(this.queued.is_none());
+        assert!(!this.busy);
+        assert_eq!(this.input.read(cx).value().as_str(), "Keep this idea");
+    });
+}
+
+#[gpui_kit::test]
+fn floating_windows_move_resize_reset_and_preserve_drafts(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+    let work = store.create(dir.path(), "Theme test").unwrap();
+    store
+        .update_session(&work.id, |s| {
+            s.draft = "Keep my idea".into();
+            Ok(())
+        })
+        .unwrap();
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    cx.update(gpui_kit::init);
+    let mut view = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let forge = cx.new(|cx| Forge::new(dir.path().into(), store.clone(), runtime, window, cx));
+        view = Some(forge.clone());
+        gpui_kit::base::Root::new(forge, window, cx)
+    });
+    let view = view.unwrap();
+    visual.simulate_resize(size(px(1280.), px(850.)));
+    let mut palettes = Vec::new();
+    for style in appearance::Style::ALL {
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                let before = serde_json::to_value(&this.layout).unwrap();
+                this.choose_style(style, cx);
+                assert_eq!(serde_json::to_value(&this.layout).unwrap(), before);
+                assert_eq!(this.input.read(cx).value().as_str(), "Keep my idea");
+                palettes.push(cx.theme().background);
+                let saved: serde_json::Value = serde_json::from_slice(
+                    &std::fs::read(dir.path().join("preferences.json")).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(appearance::Style::read(&saved), style);
+            });
+            window.draw(cx).clear(cx);
+        });
+        let conversation = visual.debug_bounds("pane-0").unwrap();
+        let result = visual.debug_bounds("pane-1").unwrap();
+        assert!(conversation.right() < result.left());
+        let composer = visual.debug_bounds("composer").unwrap();
+        assert!(
+            composer.bottom() < conversation.bottom(),
+            "composer={composer:?}; conversation={conversation:?}"
+        );
+        let maximize = visual.debug_bounds("maximize-1").unwrap().center();
+        visual.simulate_click(maximize, Modifiers::default());
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("pane-0").is_none());
+        let expanded = visual.debug_bounds("pane-1").unwrap();
+        assert!(expanded.size.width > result.size.width);
+        visual.update(|_, cx| {
+            view.update(cx, |this, cx| {
+                this.choose_style(style, cx);
+                assert_eq!(this.layout.maximized, Some(1));
+            })
+        });
+        let maximize = visual.debug_bounds("maximize-1").unwrap().center();
+        visual.simulate_click(maximize, Modifiers::default());
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(visual.debug_bounds("pane-0").unwrap(), conversation);
+    }
+    assert!(palettes[0] != palettes[1] && palettes[1] != palettes[2] && palettes[0] != palettes[2]);
+    let chats = visual.debug_bounds("rail-2").unwrap().center();
+    visual.simulate_click(chats, Modifiers::default());
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    let sidebar = visual.debug_bounds("pane-2").unwrap();
+    assert!(sidebar.size.width > px(250.));
+    assert!(visual.debug_bounds("resize-2-7").is_some());
+    let chats = visual.debug_bounds("rail-2").unwrap().center();
+    visual.simulate_click(chats, Modifiers::default());
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(visual.debug_bounds("pane-2").is_none());
+    assert_eq!(store.session(&work.id).unwrap().draft, "Keep my idea");
+    assert!(store.session(&work.id).unwrap().pending.is_none());
+    assert_eq!(store.list().unwrap().len(), 1);
+    for (width, height) in [(1920., 1080.), (3440., 1394.)] {
+        visual.simulate_resize(size(px(width), px(height)));
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let chat = visual.debug_bounds("pane-0").unwrap();
+        let result = visual.debug_bounds("pane-1").unwrap();
+        let header = visual.debug_bounds("pane-header-1").unwrap();
+        let content = visual.debug_bounds("preview-content").unwrap();
+        assert!(
+            chat.left() < px(170.),
+            "Workspace must not be centered in a capped frame"
+        );
+        assert!(
+            result.right() > px(width - 70.),
+            "Result must use ultrawide width"
+        );
+        assert!(
+            result.bottom() > px(height - 70.),
+            "Result must use available height"
+        );
+        assert!(
+            content.top() - header.bottom() < px(2.),
+            "No redundant result toolbar"
+        );
+        assert!(content.bottom() <= result.bottom());
+    }
+    visual.simulate_resize(size(px(1600.), px(1000.)));
+    for pane in 0..4 {
+        visual.update(|_, cx| {
+            view.update(cx, |this, cx| {
+                this.layout.panes[pane].rect = [0.1, 0.1, 0.5, 0.6];
+                this.layout.raise(pane);
+                cx.notify();
+            })
+        });
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let before = visual
+            .debug_bounds(["pane-0", "pane-1", "pane-2", "pane-3"][pane])
+            .unwrap();
+        let grip = visual
+            .debug_bounds(["resize-0-7", "resize-1-7", "resize-2-7", "resize-3-7"][pane])
+            .unwrap()
+            .center();
+        let end = grip - point(px(90.), px(70.));
+        visual.simulate_mouse_down(grip, MouseButton::Left, Modifiers::default());
+        visual.simulate_mouse_move(
+            grip - point(px(12.), px(12.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        visual.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+        visual.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let resized = visual
+            .debug_bounds(["pane-0", "pane-1", "pane-2", "pane-3"][pane])
+            .unwrap();
+        assert!(
+            resized.size.width < before.size.width - px(50.),
+            "Pane {pane} must resize"
+        );
+        assert!(resized.size.height < before.size.height - px(40.));
+        let title = visual
+            .debug_bounds(
+                [
+                    "pane-header-0",
+                    "pane-header-1",
+                    "pane-header-2",
+                    "pane-header-3",
+                ][pane],
+            )
+            .unwrap()
+            .origin
+            + point(px(90.), px(26.));
+        let end = title + point(px(120.), px(80.));
+        visual.simulate_mouse_down(title, MouseButton::Left, Modifiers::default());
+        visual.simulate_mouse_move(
+            title + point(px(12.), px(12.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        visual.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+        visual.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let moved = visual
+            .debug_bounds(["pane-0", "pane-1", "pane-2", "pane-3"][pane])
+            .unwrap();
+        assert!(
+            moved.left() > resized.left() + px(90.),
+            "Pane {pane} must move"
+        );
+        assert!(moved.top() > resized.top() + px(50.));
+        let persisted = workspace::Layout::load(&dir.path().join("layout.json"));
+        visual.update(|_, cx| assert_eq!(persisted, view.read(cx).layout));
+    }
+    let handles = [
+        "resize-0-0",
+        "resize-0-1",
+        "resize-0-2",
+        "resize-0-3",
+        "resize-0-4",
+        "resize-0-5",
+        "resize-0-6",
+        "resize-0-7",
+    ];
+    for (index, direction) in [
+        [-1., 0.],
+        [1., 0.],
+        [0., -1.],
+        [0., 1.],
+        [-1., -1.],
+        [1., -1.],
+        [-1., 1.],
+        [1., 1.],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        visual.update(|_, cx| {
+            view.update(cx, |this, cx| {
+                this.layout.panes[0].rect = [0.2, 0.2, 0.5, 0.5];
+                this.layout.raise(0);
+                cx.notify();
+            })
+        });
+        for sign in [1., -1.] {
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            let before = visual.debug_bounds("pane-0").unwrap();
+            let grip = visual.debug_bounds(handles[index]).unwrap().center();
+            let delta = point(px(direction[0] * 30. * sign), px(direction[1] * 30. * sign));
+            visual.simulate_mouse_down(grip, MouseButton::Left, Modifiers::default());
+            visual.simulate_mouse_move(grip + delta * 0.4, MouseButton::Left, Modifiers::default());
+            visual.simulate_mouse_move(grip + delta, MouseButton::Left, Modifiers::default());
+            visual.simulate_mouse_up(grip + delta, MouseButton::Left, Modifiers::default());
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            let after = visual.debug_bounds("pane-0").unwrap();
+            if direction[0] != 0. {
+                assert!(
+                    f32::from(after.size.width - before.size.width) * sign > 20.,
+                    "Horizontal resize handle {index}"
+                );
+            }
+            if direction[1] != 0. {
+                assert!(
+                    f32::from(after.size.height - before.size.height) * sign > 20.,
+                    "Vertical resize handle {index}"
+                );
+            }
+        }
+    }
+    let reset = visual.debug_bounds("reset-layout").unwrap().center();
+    visual.simulate_click(reset, Modifiers::default());
+    visual.update(|_, cx| assert_eq!(view.read(cx).layout, workspace::Layout::default()));
+    assert_eq!(
+        workspace::Layout::load(&dir.path().join("layout.json")),
+        workspace::Layout::default()
+    );
+    assert_eq!(store.session(&work.id).unwrap().draft, "Keep my idea");
+    visual.update(|window, _| window.remove_window());
+}
+
+#[gpui_kit::test]
+fn clipboard_and_file_drop_attach_images_without_losing_text_or_draft(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let image_path = dir.path().join("reference.png");
+    image::RgbImage::from_pixel(16, 16, image::Rgb([200, 70, 20]))
+        .save(&image_path)
+        .unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+    let work = store.create(dir.path(), "Image test").unwrap();
+    store
+        .update_session(&work.id, |s| {
+            s.draft = "A caption".into();
+            Ok(())
+        })
+        .unwrap();
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    cx.update(gpui_kit::init);
+    let mut view = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let forge = cx.new(|cx| Forge::new(dir.path().into(), store.clone(), runtime, window, cx));
+        view = Some(forge.clone());
+        gpui_kit::base::Root::new(forge, window, cx)
+    });
+    let view = view.unwrap();
+    visual.simulate_resize(size(px(1280.), px(850.)));
+    visual.update(|window, cx| {
+        view.update(cx, |this, cx| {
+            this.appearance = json!({"theme":"dark","style":"obsidiana"});
+            appearance::apply(&this.appearance, cx);
+            assert_eq!(cx.theme().radius, px(6.));
+            assert_eq!(cx.theme().primary, cx.theme().button_primary);
+            this.input
+                .update(cx, |s, cx| s.set_value("A caption", window, cx));
+            this.input.focus_handle(cx).focus(window, cx);
+        });
+        window.draw(cx).clear(cx);
+        cx.write_to_clipboard(ClipboardItem::new_image(&Image::from_bytes(
+            ImageFormat::Png,
+            std::fs::read(&image_path).unwrap(),
+        )));
+        window.dispatch_action(Box::new(gpui_kit::component::input::Paste), cx);
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    let session = store.session(&work.id).unwrap();
+    assert_eq!(session.draft, "A caption");
+    assert_eq!(session.attachments.len(), 1);
+    assert!(Path::new(&session.attachments[0]).is_file());
+    let composer = visual.debug_bounds("composer").unwrap();
+    visual.simulate_event(FileDropEvent::Entered {
+        position: composer.center(),
+        paths: ExternalPaths(vec![image_path.clone()].into()),
+    });
+    visual.simulate_event(FileDropEvent::Submit {
+        position: composer.center(),
+    });
+    visual.simulate_event(FileDropEvent::Ended);
+    visual.run_until_parked();
+    assert_eq!(store.session(&work.id).unwrap().attachments.len(), 2);
+    visual.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        cx.write_to_clipboard(ClipboardItem::new_string(" plain text".into()));
+        window.dispatch_action(Box::new(gpui_kit::component::input::Paste), cx);
+    });
+    assert!(
+        store
+            .session(&work.id)
+            .unwrap()
+            .draft
+            .contains("plain text")
+    );
+    visual.update(|window, _| window.remove_window());
+    let reopened = Store::open(&dir.path().join("state.db")).unwrap();
+    assert_eq!(reopened.session(&work.id).unwrap().attachments.len(), 2);
+    assert!(image_path.is_file());
+}
+
+#[gpui_kit::test]
+fn attachment_import_keeps_origin_draft_and_rejects_partial_batches(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+    let first = store.create(dir.path(), "First").unwrap();
+    let second = store.create(dir.path(), "Second").unwrap();
+    let reference = dir.path().join("reference.txt");
+    std::fs::write(&reference, "Original reference").unwrap();
+    let invalid = dir.path().join("invalid.png");
+    std::fs::write(&invalid, "Not an image").unwrap();
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    cx.update(gpui_kit::init);
+    let mut view = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let forge = cx.new(|cx| Forge::new(dir.path().into(), store.clone(), runtime, window, cx));
+        view = Some(forge.clone());
+        gpui_kit::base::Root::new(forge, window, cx)
+    });
+    let view = view.unwrap();
+    let (sender, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+    visual.update(|window, cx| {
+        view.update(cx, |this, cx| {
+            this.select(first.clone(), window, cx);
+            this.ready = true;
+            this.commands = Some(sender);
+            this.attach_paths(&first.id, std::slice::from_ref(&reference), window, cx);
+            assert!(
+                this.attachments_loading(),
+                "Import must return control before file processing"
+            );
+            this.input.update(cx, |s, cx| {
+                s.set_value("Edited while preparing", window, cx)
+            });
+            this.send(window, cx);
+            assert!(!this.busy);
+            assert!(this.queued.is_none());
+            assert!(
+                incoming.try_recv().is_err(),
+                "Send cannot overtake a pending attachment"
+            );
+        })
+    });
+    visual.update(|window, cx| {
+        view.update(cx, |this, cx| {
+            this.select(second.clone(), window, cx);
+            assert!(
+                !this.attachments_loading(),
+                "Another conversation is independent"
+            );
+        })
+    });
+    visual.run_until_parked();
+    let saved = store.session(&first.id).unwrap();
+    assert_eq!(saved.draft, "Edited while preparing");
+    assert_eq!(saved.attachments.len(), 1);
+    assert!(store.session(&second.id).unwrap().attachments.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(&saved.attachments[0]).unwrap(),
+        "Original reference"
+    );
+    visual.update(|window, cx| {
+        view.update(cx, |this, cx| {
+            assert!(this.importing.is_none());
+            this.attach_paths(&first.id, &[reference.clone(), invalid], window, cx);
+            assert!(
+                !this.request_close(cx),
+                "Closing waits for the pending reference"
+            );
+        })
+    });
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        view.update(cx, |this, _| {
+            assert!(this.importing.is_none());
+            assert!(
+                !this.close_after_import,
+                "An import failure keeps the window open for recovery"
+            );
+            assert!(this.error.as_ref().unwrap().contains("Nenhum arquivo"));
+        })
+    });
+    assert_eq!(
+        store.session(&first.id).unwrap().attachments,
+        saved.attachments
+    );
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("Attachments").join(&first.id))
+            .unwrap()
+            .count(),
+        1,
+        "Failed batch must remove its private copies without changing existing attachments"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&reference).unwrap(),
+        "Original reference"
+    );
+    visual.update(|window, cx| {
+        view.update(cx, |this, cx| {
+            this.attach_paths(&second.id, std::slice::from_ref(&reference), window, cx);
+            assert!(!this.request_close(cx));
+        })
+    });
+    visual.run_until_parked();
+    assert!(
+        cx.update(|cx| cx.windows().is_empty()),
+        "Close completes after the reference is durable"
+    );
+    let reopened = Store::open(&dir.path().join("state.db")).unwrap();
+    assert_eq!(reopened.session(&second.id).unwrap().attachments.len(), 1);
+    assert_eq!(
+        reopened.session(&first.id).unwrap().attachments,
+        saved.attachments
+    );
+}
+
+/// Real DirectX pixels from a hidden, unfocused window. No host connection or user data.
+#[test]
+#[cfg(windows)]
+#[ignore = "Explicit visual review only; writes native renders without showing a window"]
+fn theme_visual_capture() {
+    capture_themes(false);
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "Focused native loading/error captures; no foreground window or host connection"]
+fn theme_transient_visual_capture() {
+    capture_themes(true);
+}
+
+#[cfg(windows)]
+fn capture_themes(transient: bool) {
+    let output = PathBuf::from(std::env::var_os("FORGE_VISUAL_DIR").expect("FORGE_VISUAL_DIR"));
+    std::fs::create_dir_all(&output).unwrap();
+    let failures = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let observed = failures.clone();
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+            store.create(dir.path(), "").unwrap();
+            let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+            let (handle, view) = gpui_kit::open_window(
+                WindowOptions {
+                    show: false,
+                    focus: false,
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(1600.), px(1000.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| Forge::new(dir.path().into(), store, runtime, window, cx)),
+            )
+            .unwrap();
+            cx.spawn(async move |cx| {
+                for (style, wide) in appearance::Style::ALL
+                    .into_iter()
+                    .map(|s| (s, false))
+                    .chain([(appearance::Style::Tide, true)])
+                    .filter(|(_, wide)| !transient || !wide)
+                {
+                    let setup = handle.update(cx, |_, window, cx| {
+                        window.resize(if wide {
+                            size(px(3438.), px(1385.))
+                        } else {
+                            size(px(1600.), px(1000.))
+                        });
+                        window.bounds_changed(cx);
+                        view.update(cx, |this, cx| {
+                            this.messages.clear();
+                            this.result().update(cx, |result, _| result.preview = preview::Preview::default());
+                            this.appearance["theme"] = json!("dark");
+                            this.choose_style(style, cx);
+                        });
+                    });
+                    if let Err(e) = setup {
+                        failures.lock().unwrap().push(e.to_string());
+                        break;
+                    }
+                    if transient {
+                        for (state, loading) in [("loading", true), ("error", false)] {
+                            let _ = handle.update(cx, |_, window, cx| view.update(cx, |this, cx| {
+                                this.ready = loading;
+                                this.busy = loading;
+                                this.status = if loading { "Trabalhando…" } else { "Conexão interrompida" }.into();
+                                this.error = (!loading).then(|| "A conexão com o serviço falhou. Confira sua conexão e reconecte para verificar o histórico antes de reenviar; parte do trabalho pode já ter sido feita.".into());
+                                this.result().update(cx, |result, _| result.preview = preview::Preview::default());
+                                this.result().update(cx, |result, cx| {
+                                result.preview.title = "convite.html".into();
+                                result.preview.reference = Some(dir.path().join("convite.html").to_string_lossy().into_owned());
+                                result.preview.content = if loading { preview::Content::Loading } else { preview::Content::Error("Não foi possível abrir convite.html. Confira se o arquivo ainda existe e use Atualizar para tentar novamente.".into()) };
+                                    cx.notify();
+                                });
+                                this.input.update(cx, |input, cx| input.set_value("Quero continuar de onde paramos.", window, cx));
+                                cx.notify();
+                            }));
+                            for _ in 0..10 {
+                                let _ = handle.update(cx, |_, window, cx| window.draw(cx).clear(cx));
+                                cx.background_executor().timer(Duration::from_millis(100)).await;
+                            }
+                            let path = output.join(format!("{}-{state}.png", style.id()));
+                            let captured = handle.update(cx, |_, window, _| -> Result<()> {
+                                window.render_to_image()?.save(path)?;
+                                Ok(())
+                            });
+                            if let Err(error) = captured.and_then(|r| r) {
+                                failures.lock().unwrap().push(error.to_string());
+                            }
+                        }
+                        continue;
+                    }
+                    // Let asynchronous image decoding and the native atlas settle offscreen.
+                    for _ in 0..10 {
+                        let _ = handle.update(cx, |_, window, cx| window.draw(cx).clear(cx));
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
+                    }
+                    let path = output.join(format!(
+                        "{}{}.png",
+                        style.id(),
+                        if wide { "-wide" } else { "" }
+                    ));
+                    let rendered = handle.update(cx, |_, window, _| -> Result<()> {
+                        let pixels = window.render_to_image()?;
+                        anyhow::ensure!(
+                            pixels.width() >= 1000 && pixels.height() >= 700,
+                            "Capture is unexpectedly small"
+                        );
+                        pixels.save(&path)?;
+                        Ok(())
+                    });
+                    if let Err(e) = rendered.and_then(|r| r) {
+                        failures.lock().unwrap().push(e.to_string());
+                    }
+                    if !wide {
+                        let reference = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("design/materials/mare-glass.png");
+                        let _ = handle.update(cx, |_, _, cx| view.update(cx, |this,cx| {
+                            this.messages = vec![
+                                Message { id: "visual-user".into(), role: "user", text: "Vamos usar esta luz como referência para a criação.".into(), incomplete: false, images: vec![reference.to_string_lossy().into_owned()] },
+                                Message { id: "visual-agent".into(), role: "assistant", text: "A luz atravessa o vidro e dá profundidade ao espaço. Podemos manter essa atmosfera e deixar o conteúdo respirar.".into(), incomplete: false, images: vec![] },
+                            ];
+                            this.open_reference(&reference.to_string_lossy(),cx);
+                        }));
+                        for _ in 0..10 {
+                            let _ = handle.update(cx, |_,window,cx|window.draw(cx).clear(cx));
+                            cx.background_executor().timer(Duration::from_millis(100)).await;
+                        }
+                        let path = output.join(format!("{}-reference.png",style.id()));
+                        let captured = handle.update(cx, |_,window,_| -> Result<()> { window.render_to_image()?.save(path)?; Ok(()) });
+                        if let Err(e) = captured.and_then(|r|r) { failures.lock().unwrap().push(e.to_string()); }
+                    }
+                }
+                drop(dir);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    let failures = observed.lock().unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+}

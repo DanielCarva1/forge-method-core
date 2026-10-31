@@ -1,6 +1,0 @@
-{
-    "schema_version":  "0.1",
-    "evidence_id":  "graph-task-a",
-    "summary":  "WorkflowGraph preview safety evidence",
-    "fixture_only":  true
-}

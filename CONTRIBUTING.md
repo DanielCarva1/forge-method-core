@@ -1,37 +1,131 @@
 # Contributing
 
-Thank you for improving Forge Method Core. Because Forge governs authority and
-durable mutation, contributions must preserve the distinction between typed
-candidate data, verified external evidence, opaque admitted authority, and
-kernel-derived state.
+Read [context](CONTEXT.md), the relevant [ADRs](docs/adr/README.md), the
+[development plan](docs/development-plan.md) and the current
+[desktop checkpoint](apps/desktop/README.md). Preserve unrelated pending work.
 
-Start with the full [contributor guide](docs/contributing.md), then use the
-[verification ladder](docs/verification.md). Architecture and trust boundaries
-are documented in [docs/architecture.md](docs/architecture.md) and
-[docs/security-model.md](docs/security-model.md).
+## Focused verification
 
-Quick development loop:
+Use the existing Cargo target directory; do not create a cache per task. Inspect
+`cargo metadata --no-deps --locked --offline --format-version 1` to find it.
+Check only the affected package/target, then execute the relevant named test:
 
-```bash
-cargo fmt --all -- --check
-cargo test -p <affected-package>
-cargo clippy -p <affected-package> --all-targets -- -D clippy::pedantic
+```powershell
+cargo check -p forge-desktop --bin forge-desktop --locked --offline
+cargo test -p forge-desktop --lib attachments::tests::images_are_multimodal_inputs_and_missing_files_are_not_silently_omitted --locked --offline -- --exact
 ```
 
-Use the smallest owning command while editing. CI then owns four explicit
-evidence classes: Tier 0 (120-second steps), focused (900-second steps), native
-Linux/Windows/Intel macOS/Apple Silicon macOS platform gates (1,800-second
-steps), and one push-only cumulative P6d journey (1,800 seconds). Do not silently
-remove tests to meet a budget; preserve
-an explicit owner, trigger, timing report, and compile path. Report commands,
-results, generated artifacts, compatibility impact, and residual risks.
+That test is an example for attachment changes, not a universal gate. Core changes
+use `-p forge-core --lib` and the affected test name. A filter selecting zero tests
+is a failed verification. Use scoped Clippy when needed. Formatting uses
+`cargo fmt --all -- --check`; it does not execute the workspace test suite.
 
-For documentation-only changes, the local minimum is:
+Do not run unfiltered crate or workspace test suites without explicit human
+instruction. CI has named smoke checks; those are not proof of complete acceptance.
+Documentation-only changes need reference/content checks, not Rust builds.
 
-```bash
-cargo test --locked -p forge-core-validate --test checked_in_markdown_links
-git diff --check
+Native/host tests are separate and may require a GPU, disposable profile and
+signed-in host. Run only the exact selected test; real model turns consume usage.
+Never use a production project as a test fixture or relax host permissions to pass.
+
+## Desktop UI automation
+
+Use PowerShell 7 and the native runner for routine UI regression checks:
+
+```powershell
+./scripts/test-desktop.ps1
+./scripts/test-desktop.ps1 -Area Layout
+./scripts/test-desktop.ps1 -Area Independent,Conversation
+./scripts/test-desktop.ps1 -Area Preview
+./scripts/test-desktop.ps1 -Area Journey
+./scripts/test-desktop.ps1 -Area LiveJourney
+./scripts/test-desktop.ps1 -Area Recovery
 ```
 
-Security vulnerabilities and secrets do not belong in public issues. Follow
-[SECURITY.md](SECURITY.md).
+The default is six named checks, not the whole Rust suite. Select areas relevant
+to a change: `Independent` measures rendering isolation and interleaved updates;
+`Layout` exercises pointer movement, all eight resize handles, reset and themes;
+`Conversation` exercises keyboard submission and pending interactions; `Preview`
+uses real WebView2 in a hidden, unfocused native window, including file refresh,
+CSS/JavaScript, overlapping panes and clipping. Preview needs Windows graphics
+and the WebView2 runtime; `Independent`, `Layout` and `Conversation` use GPUI's
+simulated test platform.
+
+`Journey` exercises creation and revision together in a hidden native window:
+new work, asynchronous image import, Enter submission, actual colored pixels in
+the chat image, a native click opening the image in Result, rendered HTML/CSS,
+working JavaScript, automatic revised preview, durable delivery, the same
+work/thread/artifact, a byte-preserved second file and reconnect with image history
+and an unsent draft. Controlled host events and files make this repeatable without
+model usage. It is not a production transport or model test.
+
+`LiveJourney` is excluded from the default and CI. Explicit selection runs the
+same journey through the production host connection and uses two model turns with
+the existing signed-in account. It additionally checks the model's description of
+the attached image. No permission request is automatically granted; a requested
+decision, authentication failure, missing delivery or timeout fails visibly.
+Use it when validating real host integration, not on every layout change. Its
+default process limit is ten minutes. Host-owned conversation history may remain
+in the existing host profile; the runner deletes only its disposable project and
+test/browser profiles, never credentials or unrelated conversations.
+
+`Recovery` is deterministic E2E through the native window/composer, production
+host adapter, actual stdio transport and a separate Rust app-server fixture. The
+runner builds that peer as the `recovery-host` Cargo example; it is not packaged
+with Forge. Each scenario uses its own project/database and durable peer counters.
+Double Enter, reconnect and explicit retry are checked against the receiving
+process's attempted/accepted request counts and actual partial files. It covers:
+
+- Connection lost before acceptance, or after acceptance without a reply.
+- Transport loss during streaming and a host-reported network stream failure.
+- Stop before a turn ID, before send acknowledgement, and during an active turn.
+- Definite rejection, a dropped history read, and cancellation during connection.
+
+The checks preserve the existing delivery/file, draft, image and partial response;
+resume the same conversation; distinguish an older identical message from the
+new submission; and verify that only an explicit retry sends an unaccepted request.
+The peer is the controlled failure boundary, not the cloud model. These tests do
+not disable the machine's network, exercise a real provider outage, or establish
+exactly-once execution inside the provider. They need a native Windows graphics
+session, run without computer use/model usage, and belong in the ordinary local
+regression command. Add a focused scenario here when fixing a reproducible
+recovery bug instead of repeating manual disconnection tests.
+
+The runner builds the test binary once using Cargo's configured target/cache,
+executes each exact test in a separate process and fails on crashes, timeouts,
+ignored or zero-test results. Default execution is locked/offline; `-Online`
+allows Cargo to fetch missing dependencies. Each test has a 120-second limit
+(`-TimeoutSeconds` overrides it); compilation has a separate 20-minute limit.
+
+Fixtures and browser profiles stay in a disposable directory in the existing
+target. Cleanup waits for the run's WebView2 processes to exit and removes the
+fixtures. Failed deletion moves remaining files into root `lixo/desktop-tests`
+and fails the command. The runner overwrites one `forge-ui-checks/latest.json`
+report and `build.log` inside the configured target, recording exact tests,
+durations, failures, test-binary hash and cleanup status. It does not operate the
+installed app or use the user's project/host session. No new model turn is needed.
+
+CI runs the three simulated checks. Run `Preview`/`Journey` locally when changing native
+preview integration; hosted CI is not assumed to provide a usable graphics session.
+These checks exercise source built as a test binary, not installation/update flows.
+
+Automated checks are the default for repeatable UI behavior. Use computer use only
+for a specific visual/OS integration question the automation does not answer or
+an explicit human request, and state that gap. Do not repeat manual navigation for
+every change. Playwright can target [WebView2 content](https://playwright.dev/docs/webview2);
+it does not provide DOM locators for GPUI's native panels. Current preview checks
+already inspect the real embedded browser from Rust, so no Node test stack or
+remote-debugging port is needed for these scenarios.
+
+## Maintenance and delivery
+
+Keep only current documentation, assets and useful tests in working folders.
+Remove superseded implementations and their dedicated consumers together. Do not
+retain old source, screenshots, installers or alternate artwork as a precaution.
+Preserve user projects, credentials, active build caches and dependencies still
+used by the product. If an authorized deletion fails, isolate the remainder in
+`lixo` at the repository root and report it; a move does not free disk space.
+
+Report changes, actual verification and limitations. A render is not evidence of
+an installed journey, and an installed journey is not independent human acceptance.
+Do not commit, push or publish unless requested. Preserve human authorship.

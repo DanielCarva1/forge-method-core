@@ -1,9 +1,0 @@
-{
-  "bundle": {
-    "resources": {
-      "bundled-core/forge-core.exe": "forge-core/forge-core.exe",
-      "../../../skill/start-forge/SKILL.md": "forge-core/start-forge/SKILL.md",
-      "../../../LICENSE": "forge-core/LICENSE"
-    }
-  }
-}

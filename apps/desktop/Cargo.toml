@@ -1,0 +1,39 @@
+[package]
+name = "forge-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+forge-core = { path = "../../crates/forge-core" }
+gpui-kit = "=0.7.1"
+gpui-wry = "=0.7.1"
+raw-window-handle = "0.6"
+wry = { package = "lb-wry", version = "=0.53.3" }
+url = "2"
+mime_guess = "2"
+percent-encoding = "2"
+data-url = "0.3"
+notify = "8"
+tempfile = "3"
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+tokio.workspace = true
+futures-util = "0.3"
+tokio-util = { version = "0.7", features = ["codec"] }
+open = "5"
+dunce = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+gpui-kit = { version = "=0.7.1", features = ["test-support"] }
+
+[[example]]
+name = "recovery-host"
+path = "tests/support/recovery_host.rs"

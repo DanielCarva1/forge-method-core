@@ -1,0 +1,463 @@
+use super::*;
+use forge_desktop::artifacts::{self, Target};
+use gpui_wry::WebView;
+use notify::Watcher;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+#[derive(Default)]
+pub(super) enum Content {
+    #[default]
+    Empty,
+    Loading,
+    Image(Arc<Image>),
+    Text(String),
+    Web,
+    External,
+    Error(String),
+}
+
+pub(super) struct Preview {
+    pub reference: Option<String>,
+    pub title: String,
+    pub content: Content,
+    pub browser: Option<Entity<WebView>>,
+    browser_task: Option<Task<()>>,
+    pub covers: Vec<([f32; 4], f32)>,
+    pub frame: ([f32; 4], f32),
+    target: Option<Target>,
+    request: uuid::Uuid,
+    dirty: Arc<AtomicBool>,
+    discovered: Arc<std::sync::Mutex<Option<PathBuf>>>,
+    loading: Arc<AtomicBool>,
+    shown_loading: bool,
+    watch: Option<notify::RecommendedWatcher>,
+    last_refresh: Instant,
+}
+
+impl Default for Preview {
+    fn default() -> Self {
+        Self {
+            reference: None,
+            title: String::new(),
+            content: Content::Empty,
+            browser: None,
+            browser_task: None,
+            covers: vec![],
+            frame: ([0.; 4], 0.),
+            target: None,
+            request: uuid::Uuid::new_v4(),
+            dirty: Arc::new(AtomicBool::new(false)),
+            discovered: Arc::new(std::sync::Mutex::new(None)),
+            loading: Arc::new(AtomicBool::new(false)),
+            shown_loading: false,
+            watch: None,
+            last_refresh: Instant::now(),
+        }
+    }
+}
+
+impl Preview {
+    fn watch_creation(&mut self, root: &Path) {
+        let discovered = self.discovered.clone();
+        let root = root.to_owned();
+        let observed_root = root.clone();
+        if let Ok(mut watcher) =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                if let Ok(event) = event
+                    && matches!(
+                        event.kind,
+                        notify::EventKind::Create(_) | notify::EventKind::Modify(_)
+                    )
+                {
+                    for path in event.paths {
+                        let Ok(relative) = path.strip_prefix(&observed_root) else {
+                            continue;
+                        };
+                        if relative.components().any(|c| {
+                            c.as_os_str().to_str().is_some_and(|s| {
+                                s.starts_with('.') || matches!(s, "node_modules" | "target")
+                            })
+                        }) {
+                            continue;
+                        }
+                        if path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                            matches!(
+                                e.to_ascii_lowercase().as_str(),
+                                "html" | "htm" | "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+                            )
+                        }) {
+                            *discovered.lock().unwrap() = Some(path);
+                        }
+                    }
+                }
+            })
+            && watcher
+                .watch(&root, notify::RecursiveMode::Recursive)
+                .is_ok()
+        {
+            self.watch = Some(watcher);
+        }
+    }
+
+    pub fn text(title: String, content: String) -> Self {
+        Self {
+            title,
+            content: Content::Text(content),
+            ..Self::default()
+        }
+    }
+
+    fn watch(&mut self, data: &Path) {
+        let Some(target) = &self.target else {
+            return;
+        };
+        let Some(root) = target.watch_root() else {
+            return;
+        };
+        let changed = self.dirty.clone();
+        let browser_cache = data.join("PreviewBrowser");
+        let filter = match target {
+            Target::Image(p) | Target::Text(p) => Some(p.clone()),
+            _ => None,
+        };
+        if let Ok(mut watcher) =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                if let Ok(event) = event
+                    && matches!(
+                        event.kind,
+                        notify::EventKind::Create(_)
+                            | notify::EventKind::Modify(_)
+                            | notify::EventKind::Remove(_)
+                    )
+                    && event.paths.iter().any(|p| {
+                        !dunce::simplified(p).starts_with(dunce::simplified(&browser_cache))
+                            && filter.as_ref().is_none_or(|f| f == p)
+                            && !p.components().any(|c| {
+                                matches!(
+                                    c.as_os_str().to_str(),
+                                    Some(".git" | "node_modules" | "target")
+                                )
+                            })
+                    })
+                {
+                    changed.store(true, Ordering::Relaxed);
+                }
+            })
+        {
+            let mode = if matches!(target, Target::Web { .. }) {
+                notify::RecursiveMode::Recursive
+            } else {
+                notify::RecursiveMode::NonRecursive
+            };
+            if watcher.watch(root, mode).is_ok() {
+                self.watch = Some(watcher);
+            }
+        }
+    }
+
+    pub fn loading(&self) -> bool {
+        self.loading.load(Ordering::Relaxed)
+    }
+}
+
+impl panes::ResultPane {
+    pub(super) fn prepare_browser(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.preview.browser.is_some()
+            || self.preview.browser_task.is_some()
+            || self.preview.loading()
+            || !matches!(self.preview.content, Content::Web)
+        {
+            return;
+        }
+        let Some(Target::Web { url, root }) = &self.preview.target else {
+            return;
+        };
+        let parent = match raw_window_handle::HasWindowHandle::window_handle(window) {
+            Ok(handle) => handle.as_raw(),
+            Err(error) => {
+                self.preview.content =
+                    Content::Error(format!("Não foi possível abrir a prévia: {error}"));
+                return;
+            }
+        };
+        let url = url.clone();
+        let root = root.clone();
+        let runtime = self.runtime.clone();
+        let data = self.data.clone();
+        let request = self.preview.request;
+        let loading = self.preview.loading.clone();
+        loading.store(true, Ordering::Relaxed);
+        self.preview.browser_task = Some(cx.spawn_in(window, async move |view, cx| {
+        // The task belongs to this window's Forge entity and is cancelled with the preview.
+        // Await WebView2 outside a GPUI update: its synchronous builder pumps messages
+        // while GPUI is already borrowed by render, causing reentrant entity updates.
+        let parent = unsafe { raw_window_handle::WindowHandle::borrow_raw(parent) };
+        let mut context = wry::WebContext::new(Some(data.join("PreviewBrowser")));
+        let result = wry::WebViewBuilder::new_with_web_context(&mut context)
+            .with_url(&url)
+            .with_focused(false)
+            .with_visible(false)
+            .with_incognito(true)
+            .with_navigation_handler(|url| {
+                url.starts_with("http://")
+                    || url.starts_with("https://")
+                    || url.starts_with("forge-preview://localhost/")
+            })
+            .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+            .with_on_page_load_handler(move |event, _| {
+                loading.store(
+                    matches!(event, wry::PageLoadEvent::Started),
+                    Ordering::Relaxed,
+                )
+            })
+            .with_asynchronous_custom_protocol(
+                "forge-preview".into(),
+                move |_, request, responder| {
+                    #[cfg(test)]
+                    eprintln!("preview request {}", request.uri());
+                    let root = root.clone();
+                    runtime.spawn_blocking(move || {
+                        let result = root
+                            .as_ref()
+                            .ok_or_else(|| anyhow::anyhow!("Sem projeto"))
+                            .and_then(|root| artifacts::resource(root, &request.uri().to_string()));
+                        #[cfg(test)]
+                        if let Err(e) = &result {
+                            eprintln!("preview resource failed: {e}");
+                        }
+                        let (status, bytes, mime) = match result {
+                            Ok((bytes, mime)) => (200, bytes, mime),
+                            Err(_) => (
+                                404,
+                                "Arquivo indisponível nesta prévia.".as_bytes().to_vec(),
+                                "text/plain; charset=utf-8".into(),
+                            ),
+                        };
+                        responder.respond(
+                            wry::http::Response::builder()
+                                .status(status)
+                                .header("Content-Type", mime)
+                                .header("Cache-Control", "no-store")
+                                .header("X-Content-Type-Options", "nosniff")
+                                .body(bytes)
+                                .unwrap(),
+                        );
+                    });
+                },
+            )
+            .build_as_child_async(&parent).await;
+        let _ = view.update_in(cx, |this, window, cx| {
+            if this.preview.request != request {
+                return;
+            }
+            this.preview.browser_task = None;
+            match result {
+                Ok(browser) => this.preview.browser = Some(cx.new(|cx| WebView::new(browser, window, cx))),
+                Err(e) => {
+                    this.preview.loading.store(false, Ordering::Relaxed);
+                    this.preview.content = Content::Error(format!(
+                        "Não foi possível abrir a prévia web. Confira a instalação do Microsoft Edge WebView2 ou use Abrir fora do Forge. {e}"
+                    ));
+                }
+            }
+            cx.notify();
+        });
+        }));
+    }
+}
+
+// Wry is a native child window. Clip it to the visible portions of its GPUI
+// pane so floating panels above it keep their pixels and mouse input.
+#[cfg(windows)]
+pub(super) fn clip_browser(
+    browser: &WebView,
+    frame: ([f32; 4], f32),
+    covers: &[([f32; 4], f32)],
+    scale: f32,
+) {
+    use windows::Win32::{Foundation::HWND, Graphics::Gdi::*};
+    use wry::WebViewExtWindows;
+    let bounds = browser.bounds();
+    let x = f32::from(bounds.origin.x);
+    let y = f32::from(bounds.origin.y);
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    // The controller's parent is Wry's owned child, never the GPUI root HWND.
+    unsafe {
+        let mut child = HWND::default();
+        if browser.controller().ParentWindow(&mut child).is_err() || child.0.is_null() {
+            return;
+        }
+        let region = CreateRectRgn(0, 0, (w * scale).ceil() as i32, (h * scale).ceil() as i32);
+        let shape = |([cx, cy, cw, ch], radius): ([f32; 4], f32)| {
+            let left = ((cx - x) * scale).floor() as i32;
+            let top = ((cy - y) * scale).floor() as i32;
+            let right = ((cx + cw - x) * scale).ceil() as i32;
+            let bottom = ((cy + ch - y) * scale).ceil() as i32;
+            if radius > 0. {
+                CreateRoundRectRgn(
+                    left,
+                    top,
+                    right,
+                    bottom,
+                    (2. * radius * scale).ceil() as i32,
+                    (2. * radius * scale).ceil() as i32,
+                )
+            } else {
+                CreateRectRgn(left, top, right, bottom)
+            }
+        };
+        let outline = shape(frame);
+        CombineRgn(Some(region), Some(region), Some(outline), RGN_AND);
+        let _ = DeleteObject(outline.into());
+        for cover in covers {
+            let cut = shape(*cover);
+            CombineRgn(Some(region), Some(region), Some(cut), RGN_DIFF);
+            let _ = DeleteObject(cut.into());
+        }
+        if SetWindowRgn(child, Some(region), true) == 0 {
+            let _ = DeleteObject(region.into());
+        }
+    }
+}
+
+impl panes::ResultPane {
+    pub(super) fn open_reference(&mut self, reference: &str, cx: &mut Context<Self>) {
+        self.preview = Preview {
+            reference: Some(reference.to_owned()),
+            title: if reference.starts_with("data:") {
+                "Imagem da conversa".into()
+            } else {
+                Path::new(reference)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            },
+            content: Content::Loading,
+            ..Preview::default()
+        };
+        self.reload_preview(cx);
+        self.request_show(cx);
+    }
+
+    pub(super) fn reload_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(reference) = self.preview.reference.clone() else {
+            return;
+        };
+        let root = self
+            .work
+            .as_ref()
+            .map(|w| PathBuf::from(&w.root))
+            .unwrap_or_default();
+        self.preview.last_refresh = Instant::now();
+        self.preview.browser_task = None;
+        self.preview.loading.store(true, Ordering::Relaxed);
+        let request = uuid::Uuid::new_v4();
+        self.preview.request = request;
+        let load = cx.background_executor().spawn(async move {
+            if reference.starts_with("data:") {
+                return Ok((None, Content::Image(media::embedded_image(&reference)?)));
+            }
+            let target = Target::resolve(&root, &reference)?;
+            let content = match &target {
+                Target::Image(path) => {
+                    anyhow::ensure!(
+                        path.metadata()?.len() <= 64 * 1024 * 1024,
+                        "Imagem grande demais para a prévia."
+                    );
+                    let bytes = std::fs::read(path)?;
+                    let mime = image::guess_format(&bytes)?.to_mime_type();
+                    let format = ImageFormat::from_mime_type(mime)
+                        .ok_or_else(|| anyhow::anyhow!("Formato de imagem não suportado"))?;
+                    Content::Image(Arc::new(Image::from_bytes(format, bytes)))
+                }
+                Target::Text(path) => Content::Text(artifacts::read_text(path)?),
+                Target::Web { .. } => Content::Web,
+                Target::External(_) => Content::External,
+            };
+            Ok::<_, anyhow::Error>((Some(target), content))
+        });
+        cx.spawn(async move |view, cx| {
+            let result = load.await;
+            let _ = view.update(cx, |this, cx| {
+                if this.preview.request != request {
+                    return;
+                }
+                this.preview.loading.store(false, Ordering::Relaxed);
+                match result {
+                    Ok((target, content)) => {
+                        if this.preview.target != target {
+                            this.preview.browser = None;
+                            this.preview.watch = None;
+                            this.preview.target = target;
+                            this.preview.watch(&this.data);
+                        } else if let Some(browser) = &this.preview.browser {
+                            if let Err(e) = browser.read(cx).reload() {
+                                this.preview.content = Content::Error(format!(
+                                    "Não foi possível atualizar a prévia: {e}"
+                                ));
+                                cx.notify();
+                                return;
+                            }
+                        }
+                        this.preview.content = content;
+                    }
+                    Err(e) => {
+                        this.preview.browser = None;
+                        this.preview.content = Content::Error(e.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn follow_preview(&mut self, cx: &mut Context<Self>) {
+        if self.preview.reference.is_none() {
+            if self.preview.watch.is_none()
+                && let Some(work) = &self.work
+            {
+                self.preview.watch_creation(Path::new(&work.root));
+            }
+            let discovered = self.preview.discovered.lock().unwrap().take();
+            if let Some(path) = discovered
+                && path.is_file()
+            {
+                self.open_reference(&path.to_string_lossy(), cx);
+            }
+        }
+        let loading = self.preview.loading();
+        if loading != self.preview.shown_loading {
+            self.preview.shown_loading = loading;
+            cx.notify();
+        }
+        let delivery = self.work.as_ref().and_then(|w| {
+            w.delivery
+                .as_ref()
+                .map(|d| ((w.id.clone(), w.revision), d.artifacts.clone()))
+        });
+        if let Some((key, artifacts)) = delivery
+            && self.preview_delivery.as_ref() != Some(&key)
+        {
+            self.preview_delivery = Some(key);
+            if let Some(first) = artifacts.first()
+                && self
+                    .preview
+                    .reference
+                    .as_ref()
+                    .is_none_or(|r| !artifacts.contains(r))
+            {
+                self.open_reference(first, cx);
+            }
+        }
+        if self.preview.last_refresh.elapsed() >= Duration::from_millis(600)
+            && self.preview.dirty.swap(false, Ordering::Relaxed)
+        {
+            self.reload_preview(cx);
+        }
+    }
+}

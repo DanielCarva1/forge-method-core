@@ -1,4 +1,2 @@
-src-tauri/target/
-src-tauri/gen/
-src-tauri/bundled-core/
+target/
 node_modules/
