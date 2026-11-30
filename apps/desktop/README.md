@@ -45,7 +45,7 @@ Text sent to agents stays English; agents answer in the person's language. The
 installer auto-selects English or Portuguese; `README.html` (English) ships next to
 `LEIA-ME.html`. API connections now pass OpenCode `permission` rules: project
 edits proceed; shell commands and outside paths ask in Forge (validated with
-OpenCode 1.14.33 `debug config`; Providers check passed). Version 0.3.0. Nothing committed or published in this slice.
+OpenCode 1.14.33 `debug config`; Providers check passed). Version 0.3.0.
 
 Verification actually run: desktop check, Clippy `-D warnings`, fmt, lib tests
 (20 passed), and `test-desktop.ps1` areas Layout, Conversation, Connection,
@@ -59,10 +59,11 @@ running (window title Forge). No visual inspection, model turn or installer run.
 Delivery: package at `D:/forge-method-core-build-cache/current-package`.
 Executable SHA256 `33F37ECB9C6714BB7128A46905C572F96EAC9EC4E4DD145CA46AA18D958B9EAF`;
 installer SHA256 `FD62AB6D697BF412BD63F179F187891AF41501F792EB98C7BB7657AB186D110D`.
-The installed copy is still 0.2.0. Installer is unsigned (SmartScreen warning).
+Installer is unsigned (SmartScreen warning).
 
-Next step: maintainer looks at the English UI, then decides on commit, push and
-a GitHub release with `Forge-Setup.exe`.
+Published: commit c119fc6f on `master` (default branch) and `codex/desktop-shell`;
+release `desktop-v0.3.0` (latest) holds `Forge-Setup.exe`. The public download
+matched the local installer SHA256. Next step: feedback from ordinary use.
 
 Limits: an installed agent (Codex, Claude Agent ACP or OpenCode) is still required
 to use Forge. See READINESS and the development plan for acceptance limits.
