@@ -56,14 +56,18 @@ saved `preferences.json` as a project change. The NSIS script compiles with `/WX
 The packaged executable launched with a temporary profile in English and stayed
 running (window title Forge). No visual inspection, model turn or installer run.
 
-Delivery: package at `D:/forge-method-core-build-cache/current-package`.
-Executable SHA256 `33F37ECB9C6714BB7128A46905C572F96EAC9EC4E4DD145CA46AA18D958B9EAF`;
-installer SHA256 `FD62AB6D697BF412BD63F179F187891AF41501F792EB98C7BB7657AB186D110D`.
-Installer is unsigned (SmartScreen warning).
+Follow-up 0.3.1: light-mode glass panes used a dark tint and looked murky (the
+default for light-mode Windows); they now use pale tints. "Reset layout" keeps
+contrast in Painting dark. First-use copy names Codex, Claude and API keys.
+Checked by window captures of the installed 0.3.1 and the release build in all
+light/dark variants (temporary profiles), all ten UI areas, and LiveJourney with
+the real signed-in Codex: first run failed once on a 30s reconnect timeout
+(graceful notice, nothing resent), second run passed (101s).
 
-Published: commit c119fc6f on `master` (default branch) and `codex/desktop-shell`;
-release `desktop-v0.3.0` (latest) holds `Forge-Setup.exe`. The public download
-matched the local installer SHA256. Next step: feedback from ordinary use.
+Delivery: package at `D:/forge-method-core-build-cache/current-package`.
+Installer SHA256 `E1D5D2CFE06EE7B3CE33B4D3831C959DBEFBDBACA4B08D6ED929080522BD12BD`.
+0.3.1 is installed at `D:/UserApps/User/ForgeNative/bin`. The public release is
+still 0.3.0 (`desktop-v0.3.0`); 0.3.1 is committed locally, not published.
 
 Limits: an installed agent (Codex, Claude Agent ACP or OpenCode) is still required
 to use Forge. See READINESS and the development plan for acceptance limits.

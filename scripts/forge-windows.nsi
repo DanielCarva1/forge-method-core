@@ -5,7 +5,7 @@ Unicode true
   !error "Pass /DPACKAGE=<prepared package directory>"
 !endif
 !ifndef VERSION
-  !define VERSION "0.3.0"
+  !define VERSION "0.3.1"
 !endif
 !ifndef OUTPUT
   !define OUTPUT "${PACKAGE}\Forge-Setup.exe"

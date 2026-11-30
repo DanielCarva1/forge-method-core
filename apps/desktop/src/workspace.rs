@@ -347,23 +347,33 @@ impl Forge {
             rgb(0x2e5051).into()
         };
         let solid = self.appearance["solid"] == true || self.appearance["contrast"] == true;
-        let highlight = rgb(if style == appearance::Style::Obsidian {
-            0x433a30
+        // Glass follows luminosity: dark tints under light text, pale tints
+        // under dark text. A dark tint on a light canvas reads as murky gray.
+        let (highlight, base): (Hsla, Hsla) = match (style == appearance::Style::Obsidian, dark) {
+            (true, true) => (rgb(0x433a30).into(), canvas),
+            (false, true) => (rgb(0x163b40).into(), canvas),
+            (true, false) => (rgb(0xfbf8f2).into(), rgb(0xebe7df).into()),
+            (false, false) => (rgb(0xf4f8f3).into(), rgb(0xdfeae5).into()),
+        };
+        let glass = if solid {
+            linear_gradient(
+                135.,
+                linear_color_stop(base, 0.),
+                linear_color_stop(base, 1.),
+            )
+        } else if dark {
+            linear_gradient(
+                135.,
+                linear_color_stop(highlight.opacity(0.66), 0.),
+                linear_color_stop(base.opacity(0.82), 1.),
+            )
         } else {
-            0x163b40
-        });
-        let glass = linear_gradient(
-            135.,
-            linear_color_stop(
-                if solid {
-                    canvas
-                } else {
-                    highlight.opacity(0.66).into()
-                },
-                0.,
-            ),
-            linear_color_stop(canvas.opacity(if solid { 1. } else { 0.82 }), 1.),
-        );
+            linear_gradient(
+                135.,
+                linear_color_stop(highlight.opacity(0.9), 0.),
+                linear_color_stop(base.opacity(0.84), 1.),
+            )
+        };
         let active = self.layout.maximized.or_else(|| {
             self.layout
                 .order
@@ -452,6 +462,7 @@ impl Forge {
                     .child(
                         Button::new("reset-layout")
                             .ghost()
+                            .text_color(rgb(if dark { 0xeeeae2 } else { 0x252525 }))
                             .label(tr!("Reset layout", "Restaurar layout"))
                             .on_click(cx.listener(|this, _, _, cx| this.reset_layout(cx))),
                     ),

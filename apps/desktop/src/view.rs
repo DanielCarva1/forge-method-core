@@ -217,7 +217,7 @@ impl Render for Conversation {
         {
             notices = notices.child(div().debug_selector(|| "connection-setup".into()).flex().flex_col().gap_2().p_3()
                 .child(tr!("Connect your account to get started", "Conecte sua conta para começar"))
-                .child(div().text_sm().child(tr!("Forge uses the Codex agent from your account. If you have not installed it yet, use the official installer, then connect here. Your draft is saved.", "O Forge usa o agente Codex da sua conta. Se ainda não o instalou, use o instalador oficial; depois conecte aqui. Seu rascunho fica salvo.")))
+                .child(div().text_sm().child(tr!("Forge works with the agent you already use. Codex is set up here; to use Claude or an API key instead, open Connection settings (the gear above). Your draft is saved.", "O Forge funciona com o agente que você já usa. Aqui está configurado o Codex; para usar Claude ou uma chave de API, abra Configurar conexão (a engrenagem acima). Seu rascunho fica salvo.")))
                 .child(div().flex().flex_wrap().gap_2()
                     .child(Button::new("setup-login").primary().label(tr!("Connect account", "Conectar conta"))
                         .on_click(self.owner.listener(|this, _, window, cx| {
