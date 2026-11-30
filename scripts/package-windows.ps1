@@ -14,6 +14,7 @@ try {
     New-Item -ItemType Directory -Force -Path $destination | Out-Null
     Copy-Item -LiteralPath $executable -Destination (Join-Path $destination 'forge-desktop.exe')
     Copy-Item -LiteralPath (Join-Path $repository 'LICENSE') -Destination $destination
+    Copy-Item -LiteralPath (Join-Path $repository 'apps/desktop/README.html') -Destination $destination
     Copy-Item -LiteralPath (Join-Path $repository 'apps/desktop/LEIA-ME.html') -Destination $destination
     $graph = cargo metadata --locked --filter-platform x86_64-pc-windows-msvc --format-version 1 | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { throw 'Cannot collect dependency notices' }
@@ -68,6 +69,7 @@ try {
         Copy-Item -LiteralPath (Join-Path $destination 'LICENSE') -Destination $installDirectory
         Copy-Item -LiteralPath $notices -Destination $installDirectory -Recurse -Force
         Copy-Item -LiteralPath (Join-Path $destination 'manifest.json') -Destination $installDirectory
+        Copy-Item -LiteralPath (Join-Path $destination 'README.html') -Destination $installDirectory
         Copy-Item -LiteralPath (Join-Path $destination 'LEIA-ME.html') -Destination $installDirectory
         if ((Get-FileHash -LiteralPath $installed).Hash -ne $hash) { throw 'Installed bytes do not match build' }
         $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Programs')) 'Forge Native.lnk'))

@@ -3,11 +3,15 @@ use serde_json::Value;
 
 impl Forge {
     pub(super) fn protocol_event(&mut self, event: Value) {
+        if let Some(work) = &self.work {
+            self.activity.observe(&event, Path::new(&work.root));
+        }
         let params = &event["params"];
         match event["method"].as_str().unwrap_or("") {
+            "forge/toolActivity" if matches!(params["status"].as_str(), Some("completed" | "failed")) => self.refresh(),
             "forge/permission" => {
                 let request = &params["request"];
-                let reason = request["reason"].as_str().unwrap_or("Esta ação precisa de autorização do host.");
+                let reason = request["reason"].as_str().unwrap_or(tr!("This action needs permission from the host.", "Esta ação precisa de autorização do host."));
                 let action = request["command"].as_str().or_else(|| request["grantRoot"].as_str()).unwrap_or("");
                 self.permission.push_back((params["id"].as_str().unwrap_or("").into(), format!("{reason}\n\n{action}")));
             }
@@ -30,7 +34,7 @@ impl Forge {
                 if item["type"] == "agentMessage" && item["delivery"] == "async"
                     && item["questions"].as_array().is_some_and(|questions| !questions.is_empty()) {
                     self.reply_requested = true;
-                    self.status = "O agente aguarda sua resposta. Escreva abaixo.".into();
+                    self.status = tr!("The agent is waiting for your reply. Write below.", "O agente aguarda sua resposta. Escreva abaixo.").into();
                 }
                 let role = match item["type"].as_str() {
                     Some("agentMessage") => Some("agent"),
@@ -56,16 +60,21 @@ impl Forge {
                 }
                 self.refresh();
             }
-            "turn/started" => { self.busy = true; self.reply_requested = false; self.error = None; self.status = "Trabalhando…".into(); }
+            "turn/started" => { self.activity.start(); self.busy = true; self.reply_requested = false; self.error = None; self.status = tr!("Working…", "Trabalhando…").into(); }
             "turn/completed" => {
+                self.activity.finish(match params["turn"]["status"].as_str() {
+                    Some("completed") => activity::Phase::Finished,
+                    Some("interrupted") => activity::Phase::Interrupted,
+                    _ => activity::Phase::Failed,
+                });
                 self.busy = false;
                 self.reply_requested = false;
                 self.permission.clear();
                 self.question.clear();
                 self.status = match params["turn"]["status"].as_str() {
-                    Some("completed") => "Resposta concluída",
-                    Some("interrupted") => "Interrompido. Você pode continuar.",
-                    _ => "O agente parou; confira a resposta.",
+                    Some("completed") => tr!("Reply complete", "Resposta concluída"),
+                    Some("interrupted") => tr!("Stopped. You can continue.", "Interrompido. Você pode continuar."),
+                    _ => tr!("The agent stopped; check the reply.", "O agente parou; confira a resposta."),
                 }.into();
                 if params["turn"]["status"] == "failed" {
                     self.error = Some(host::error_message(&params["turn"]["error"]));
@@ -81,6 +90,7 @@ impl Forge {
                 self.question.retain(|(id,_)|params["id"].as_str()!=Some(id));
             }
             "forge/disconnected" => {
+                self.activity.finish(activity::Phase::Disconnected);
                 self.commands = None;
                 self.task = None;
                 self.queued = None;
@@ -89,16 +99,17 @@ impl Forge {
                 self.reply_requested = false;
                 self.permission.clear();
                 self.question.clear();
-                self.error.get_or_insert_with(|| "Conexão encerrada. O trabalho foi preservado; reconecte para conferir o histórico.".into());
+                self.status = tr!("Agent disconnected", "Agente desconectado").into();
+                self.error.get_or_insert_with(|| tr!("The connection closed. Your work was kept; reconnect to check the history.", "Conexão encerrada. O trabalho foi preservado; reconecte para conferir o histórico.").into());
             }
             "account/login/completed" => {
                 if params["success"] == true { self.command(Command::Login); }
-                else { self.login = None; self.error = Some("Entrada cancelada ou não concluída.".into()); }
+                else { self.login = None; self.error = Some(tr!("Sign-in was cancelled or not completed.", "Entrada cancelada ou não concluída.").into()); }
             }
-            "forge/unsupportedInteraction" => self.error = Some("O host pediu uma interação que esta versão ainda não suporta. Nenhuma aprovação foi concedida.".into()),
+            "forge/unsupportedInteraction" => self.error = Some(tr!("The host asked for something this version doesn't support yet. Nothing was approved.", "O host pediu uma interação que esta versão ainda não suporta. Nenhuma aprovação foi concedida.").into()),
             "error" => {
                 if params["willRetry"] == true {
-                    self.status = "O serviço está tentando recuperar a conexão. Aguarde; não é necessário reenviar.".into();
+                    self.status = tr!("The service is trying to restore the connection. Please wait; no need to resend.", "O serviço está tentando recuperar a conexão. Aguarde; não é necessário reenviar.").into();
                 } else {
                     self.error = Some(host::error_message(&params["error"]));
                 }

@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod activity;
 mod appearance;
+mod connections;
 mod events;
 #[cfg(test)]
 mod journey_tests;
@@ -7,9 +9,9 @@ mod media;
 mod panes;
 mod preview;
 #[cfg(test)]
-mod recovery_tests;
+mod provider_tests;
 #[cfg(test)]
-mod ui_live_test;
+mod recovery_tests;
 #[cfg(test)]
 mod ui_tests;
 mod view;
@@ -21,6 +23,7 @@ use forge_desktop::{
     host::{self, Command, Event},
     questions,
 };
+use forge_desktop::{tf, tr};
 use gpui_kit::base::{Disableable, Selectable};
 use gpui_kit::component::{
     ActiveTheme, Theme, ThemeMode,
@@ -49,6 +52,7 @@ struct Forge {
     task: Option<tokio::task::JoinHandle<()>>,
     ready: bool,
     busy: bool,
+    activity: activity::Activity,
     reply_requested: bool,
     importing: Option<String>,
     close_after_import: bool,
@@ -67,6 +71,7 @@ struct Forge {
     drag_start: std::rc::Rc<std::cell::Cell<Point<Pixels>>>,
     layout_dragging: bool,
     appearance: serde_json::Value,
+    connection_editor: Option<connections::Editor>,
     materials: [Arc<Image>; 2],
     panes: Option<panes::Panes>,
     chrome: (Option<String>, bool, serde_json::Value),
@@ -84,9 +89,12 @@ impl Forge {
     ) -> Self {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Conte o que você quer criar…")
+                .placeholder(tr!(
+                    "Tell me what you want to create…",
+                    "Conte o que você quer criar…"
+                ))
                 .submit_on_enter(true)
-                .auto_grow(2, 6)
+                .auto_grow(1, 2)
         });
         let owner = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
@@ -106,7 +114,7 @@ impl Forge {
                         Ok(())
                     })
                 {
-                    this.error = Some(format!("Rascunho não salvo: {e}"));
+                    this.error = Some(tf!("Draft not saved: {e}", "Rascunho não salvo: {e}"));
                 }
             }
         });
@@ -144,6 +152,12 @@ impl Forge {
             .unwrap_or_else(
                 || serde_json::json!({"style":"obsidiana","theme":"system","contrast":false,"solid":false}),
             );
+        if cfg!(test) && appearance["language"].is_null() {
+            // Tests assert English copy; only an explicit saved language overrides.
+            forge_desktop::i18n::set(forge_desktop::i18n::Lang::En);
+        } else {
+            forge_desktop::i18n::apply_preference(&appearance);
+        }
         appearance::apply(&appearance, cx);
         cx.observe_window_appearance(window, |this, _window, cx| {
             if !matches!(this.appearance["theme"].as_str(), Some("dark" | "light")) {
@@ -168,10 +182,11 @@ impl Forge {
             task: None,
             ready: false,
             busy: false,
+            activity: activity::Activity::default(),
             reply_requested: false,
             importing: None,
             close_after_import: false,
-            status: "Agente não conectado".into(),
+            status: tr!("Agent not connected", "Agente não conectado").into(),
             error: None,
             models: vec![],
             account: None,
@@ -185,6 +200,7 @@ impl Forge {
             drag_start: Default::default(),
             layout_dragging: false,
             appearance,
+            connection_editor: None,
             materials: [
                 Arc::new(Image::from_bytes(
                     ImageFormat::Png,
@@ -242,6 +258,7 @@ impl Forge {
     }
 
     fn disconnect(&mut self) {
+        self.activity.finish(activity::Phase::Disconnected);
         self.commands = None;
         // Closing the command channel lets host::run release its stdio process.
         // Dropping the handle detaches cleanup; it does not block the UI.
@@ -266,7 +283,8 @@ impl Forge {
                 s.draft = text;
                 Ok(())
             }) {
-                self.error = Some(format!(
+                self.error = Some(tf!(
+                    "Couldn't save the draft. The conversation stays open: {error}",
                     "Não foi possível salvar o rascunho. A conversa continua aberta: {error}"
                 ));
                 cx.notify();
@@ -282,6 +300,7 @@ impl Forge {
         }
         self.disconnect();
         self.messages.clear();
+        self.activity = activity::Activity::default();
         self.scroll.reset(0);
 
         self.error = None;
@@ -293,7 +312,11 @@ impl Forge {
         self.work = Some(work);
         self.input
             .update(cx, |s, cx| s.set_value(draft, window, cx));
-        self.status = "Conte o que você quer criar.".into();
+        self.status = tr!(
+            "Tell me what you want to create.",
+            "Conte o que você quer criar."
+        )
+        .into();
         self.show_pane(0, cx);
         self.resume_saved(cx);
         cx.notify();
@@ -327,7 +350,7 @@ impl Forge {
             return;
         }
         self.error = None;
-        self.status = "Conectando…".into();
+        self.status = tr!("Connecting…", "Conectando…").into();
         let (tx, rx) = mpsc::channel();
         let (commands, incoming) = tokio::sync::mpsc::unbounded_channel();
         let store = self.store.clone();
@@ -335,10 +358,30 @@ impl Forge {
         let selected = self.appearance["host_executable"]
             .as_str()
             .map(PathBuf::from);
+        let connection = forge_desktop::connection::Connection::read(&self.appearance);
+        let data = self.data.clone();
         self.task = Some(self.runtime.spawn(async move {
             let result = async {
+                if connection.agent != forge_desktop::connection::Agent::Codex {
+                    forge_desktop::connection::check_session(&store, &id, &connection)?;
+                    let key = connection.key()?;
+                    return forge_desktop::acp::run(
+                        connection,
+                        key,
+                        store,
+                        id,
+                        &data,
+                        tx.clone(),
+                        incoming,
+                    )
+                    .await;
+                }
                 let path = host::discover(
-                    selected.as_deref(),
+                    if connection.executable.is_empty() {
+                        selected.as_deref()
+                    } else {
+                        Some(Path::new(&connection.executable))
+                    },
                     std::env::var_os("FORGE_CODEX_EXE").as_deref(),
                     std::env::var_os("LOCALAPPDATA").as_deref(),
                     std::env::var_os("PATH").as_deref(),
@@ -364,7 +407,7 @@ impl Forge {
             .and_then(|w| self.store.session(&w.id).ok())
             .is_some_and(|s| s.pending.is_some())
         {
-            self.error = Some("O envio anterior não foi confirmado. Reconecte para conferir o histórico antes de reenviar.".into());
+            self.error = Some(tr!("The previous send wasn't confirmed. Reconnect to check the history before sending again.", "O envio anterior não foi confirmado. Reconecte para conferir o histórico antes de reenviar.").into());
             cx.notify();
             return;
         }
@@ -381,7 +424,7 @@ impl Forge {
             return;
         }
         if text.trim().is_empty() {
-            text = "Veja o anexo.".into();
+            text = "See the attachment.".into();
         }
         if self.work.is_none() {
             self.create(None, window, cx);
@@ -400,7 +443,8 @@ impl Forge {
         self.error = None;
         self.reply_requested = false;
         self.busy = true;
-        self.status = "Trabalhando…".into();
+        self.activity.start();
+        self.status = tr!("Working…", "Trabalhando…").into();
         self.command(Command::Send {
             text,
             model: self.model.clone(),
@@ -413,9 +457,16 @@ impl Forge {
             .as_ref()
             .is_none_or(|tx| tx.send(command).is_err())
         {
-            self.error = Some("Conexão encerrada. Reconecte para continuar.".into());
+            self.error = Some(
+                tr!(
+                    "The connection closed. Reconnect to continue.",
+                    "Conexão encerrada. Reconecte para continuar."
+                )
+                .into(),
+            );
             self.busy = false;
             self.ready = false;
+            self.activity.finish(activity::Phase::Disconnected);
         }
     }
 
@@ -451,7 +502,11 @@ impl Forge {
     fn interrupt(&mut self) {
         if !self.ready {
             self.disconnect();
-            self.status = "Envio cancelado. Seu rascunho foi preservado.".into();
+            self.status = tr!(
+                "Send cancelled. Your draft was kept.",
+                "Envio cancelado. Seu rascunho foi preservado."
+            )
+            .into();
         } else {
             self.command(Command::Interrupt);
         }
@@ -475,7 +530,7 @@ impl Forge {
                     self.scroll.reset(messages.len());
                     self.messages = messages;
                     self.ready = true;
-                    self.status = "Agente conectado".into();
+                    self.status = tr!("Agent connected", "Agente conectado").into();
                     self.error = None;
                     self.login = None;
                     if let Some(text) = self.queued.take() {
@@ -492,18 +547,24 @@ impl Forge {
                     self.error = Some(error);
                     if !self.ready {
                         self.busy = false;
+                        self.activity.finish(activity::Phase::Failed);
                     }
                 }
                 Event::SendFailed(error) => {
                     self.error = Some(error);
                     self.busy = false;
+                    self.activity.finish(activity::Phase::Failed);
                 }
                 Event::Sent => {
                     self.clear_draft = true;
                 }
                 Event::Login { url, code } => {
                     self.login = Some((url, code));
-                    self.status = "Conclua a entrada no navegador".into();
+                    self.status = tr!(
+                        "Finish signing in in your browser",
+                        "Conclua a entrada no navegador"
+                    )
+                    .into();
                 }
                 Event::Protocol(event) => self.protocol_event(event),
             }
@@ -521,7 +582,8 @@ impl Forge {
                 let content = history
                     .iter()
                     .map(|w| {
-                        format!(
+                        tf!(
+                            "## Revision {}\n\n{}\n\n{}\n\n{}",
                             "## Revisão {}\n\n{}\n\n{}\n\n{}",
                             w.revision,
                             w.objective,
@@ -533,13 +595,19 @@ impl Forge {
                             w.delivery
                                 .as_ref()
                                 .map(|d| d.summary.as_str())
-                                .unwrap_or("Sem entrega nesta revisão.")
+                                .unwrap_or(tr!(
+                                    "No delivery in this revision.",
+                                    "Sem entrega nesta revisão."
+                                ))
                         )
                     })
                     .collect::<Vec<_>>()
                     .join("\n\n---\n\n");
                 self.result().update(cx, |view, cx| {
-                    view.preview = preview::Preview::text("Histórico do combinado".into(), content);
+                    view.preview = preview::Preview::text(
+                        tr!("Agreement history", "Histórico do combinado").into(),
+                        content,
+                    );
                     cx.notify();
                 });
                 self.show_pane(1, cx);
@@ -573,13 +641,25 @@ fn open_artifact(root: &Path, target: &str) -> Result<()> {
                 "xlsx", "docx", "pptx", "mp3", "wav", "mp4"
             ]
             .contains(&ext.as_str()),
-        "Use a pasta do projeto para inspecionar este arquivo"
+        tr!(
+            "Use the project folder to inspect this file",
+            "Use a pasta do projeto para inspecionar este arquivo"
+        )
     );
     open::that_detached(dunce::simplified(&path))?;
     Ok(())
 }
 
 fn main() {
+    let arguments = std::env::args().collect::<Vec<_>>();
+    if arguments.get(1).is_some_and(|s| s == "--work-server") {
+        if arguments.len() != 4
+            || forge_desktop::work_server::run(Path::new(&arguments[2]), &arguments[3]).is_err()
+        {
+            std::process::exit(1);
+        }
+        return;
+    }
     configure_native_renderer();
     if let Err(error) = run() {
         startup_error(&error);
@@ -596,7 +676,8 @@ fn configure_native_renderer() {
 }
 
 fn startup_error(error: &anyhow::Error) {
-    let message = format!(
+    let message = tf!(
+        "Forge couldn't open.\n\nIf it is already open, close the other window and try again. Check that there is free disk space and that the data folder is accessible. Don't delete your projects to fix this error.\n\nDetails: {error:#}",
         "Não foi possível abrir o Forge.\n\nSe ele já estiver aberto, feche a outra janela e tente novamente. Confira se há espaço em disco e acesso à pasta de dados. Não apague seus projetos para resolver este erro.\n\nDetalhes: {error:#}"
     );
     #[cfg(windows)]

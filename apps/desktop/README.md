@@ -2,7 +2,9 @@
 
 Native Rust/GPUI Kit application in the root Cargo workspace. Run
 `cargo run -p forge-desktop`. Wry/WebView2 renders HTML deliverables within the
-result pane. Codex owns model execution, tools, credentials and conversation history.
+result pane. Installed agents own execution, tools, permissions and history.
+Codex uses app-server; Claude Agent ACP and OpenCode use ACP v1. API connections
+through OpenCode support Anthropic, OpenRouter, DeepSeek and Moonshot/Kimi.
 
 ## Build and package
 
@@ -25,58 +27,42 @@ redirection must be checked before assuming a particular profile is in use.
 
 ## Automated UI checks
 
-Run `./scripts/test-desktop.ps1` in PowerShell 7 for six focused checks, or select
-`-Area Layout`, `Independent`, `Conversation`, `Preview`, `Journey` or `Recovery`.
+Run `./scripts/test-desktop.ps1` in PowerShell 7 for ten focused checks, or select
+`-Area Layout`, `Independent`, `Conversation`, `Models`, `Activity`, `Connection`, `Providers`, `Preview`,
+`Journey` or `Recovery`.
 `-Area LiveJourney` explicitly enables real model turns and is excluded from normal
 regression checks and CI. See [contributing](../../CONTRIBUTING.md#desktop-ui-automation)
 for requirements, isolation, timeouts and the single current report.
 Routine regression verification requires no computer use.
 
-## Current checkpoint — 2026-10-30
+## Current checkpoint — 2026-11-30
 
-Authorized scope: update the installed app with the recovery corrections, validate
-that executable, and commit/push the current native implementation to the existing
-GitHub repository. Naming discussion is open; no product/repository rename yet.
-No delegated worker or real model turn was used.
+Scope: English interface for an American audience, keeping Brazilian Portuguese.
+`src/i18n.rs` holds `tr!`/`tf!` (English first). The language comes from
+`FORGE_LANG`, then the Windows UI language (English unless Portuguese), and can be
+changed under Appearance → Language (saved as `language` in preferences.json).
+Text sent to agents stays English; agents answer in the person's language. The
+installer auto-selects English or Portuguese; `README.html` (English) ships next to
+`LEIA-ME.html`. API connections now pass OpenCode `permission` rules: project
+edits proceed; shell commands and outside paths ask in Forge (validated with
+OpenCode 1.14.33 `debug config`; Providers check passed). Version 0.3.0. Nothing committed or published in this slice.
 
-The minimal Rust core, four independent GPUI views and transactional submission
-reconciliation are implemented. Recovery keeps an uncertain-send marker and an
-optional history boundary; only validated inactive-thread history can resolve it.
-New drafts/references survive reconciliation, and Stop works while the host's
-send acknowledgement is outstanding. Unknown effects are never auto-replayed.
+Verification actually run: desktop check, Clippy `-D warnings`, fmt, lib tests
+(20 passed), and `test-desktop.ps1` areas Layout, Conversation, Connection,
+Providers, Activity, Models, Independent, Recovery, Preview, Journey (all pass;
+UI tests run in English via `FORGE_LANG=en`). The Layout test fixture now keeps
+its project under `Projects/`, as production does; it previously reported the
+saved `preferences.json` as a project change. The NSIS script compiles with `/WX`.
+The packaged executable launched with a temporary profile in English and stayed
+running (window title Forge). No visual inspection, model turn or installer run.
 
-Current 0.2.0 production build, package and installed executable match SHA256
-`93C22CDCB1CD3B531500420481B12B1C24C41A4292A8A404701ACA80D82C66BF`.
-Installed executable: `D:/UserApps/User/ForgeNative/bin/forge-desktop.exe`.
-Sole package: `D:/forge-method-core-build-cache/current-package`; its NSIS installer
-was regenerated (SHA256
-`57E68778BF603805542A28C5A0B2F837A66E3424E705367FBB990B88CDCE4D83`).
-User data remains `D:/UserApps/User/ForgeNative/data`; host profile
-`D:/CodexData/.codex`. Validation used separate disposable data/project folders.
+Delivery: package at `D:/forge-method-core-build-cache/current-package`.
+Executable SHA256 `33F37ECB9C6714BB7128A46905C572F96EAC9EC4E4DD145CA46AA18D958B9EAF`;
+installer SHA256 `FD62AB6D697BF412BD63F179F187891AF41501F792EB98C7BB7657AB186D110D`.
+The installed copy is still 0.2.0. Installer is unsigned (SmartScreen warning).
 
-Actual verification in this slice:
+Next step: maintainer looks at the English UI, then decides on commit, push and
+a GitHub release with `Forge-Setup.exe`.
 
-- Release compilation and `cargo fmt --all -- --check` passed.
-- `-Area Recovery,Conversation` passed: one exact test each, 18.71s and 2.19s.
-  Recovery exercised all ten controlled native fault scenarios.
-- The actual installed executable passed three additional controlled-host cases:
-  lost send acknowledgement followed by forced Forge termination and fresh-process
-  recovery (one attempt/acceptance); loss before acceptance, reconnect preserving
-  draft/image, then one explicit retry (two attempts, one acceptance); and Stop
-  while send acknowledgement was outstanding (one attempt/acceptance/interrupt).
-  SQLite checks preserved work/delivery and original/partial files. The installed
-  UI showed recovered image/history and the correct composer state.
-- Current evidence: `D:/forge-method-core-build-cache/main-target/forge-ui-checks/latest.json`,
-  including `installedAcceptance`. Disposable profiles were removed; no screenshots
-  or alternate packages were retained.
-
-Installed inspection used computer use for the specific package/runtime gap.
-The maintainer objected to foreground interruptions. Continue ordinary work and
-repeatable verification through terminal/native automation; do not bring the app
-to the foreground for routine checks.
-
-Remaining: real provider auth/quota/outage recovery; forced termination during
-real-provider execution and OS failure; clean-machine login/install/update/uninstall;
-DPI/accessibility/performance; independent human acceptance. See [READINESS](READINESS.md).
-The next smallest acceptance slice is first use on a clean profile/machine.
-No worker/build/model turn remains active. Usage/cost attribution is unavailable.
+Limits: an installed agent (Codex, Claude Agent ACP or OpenCode) is still required
+to use Forge. See READINESS and the development plan for acceptance limits.

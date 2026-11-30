@@ -27,6 +27,14 @@ Panes move, resize, maximize, minimize, reopen and organize. Maximizing one hide
 the others temporarily and restoring recovers the layout. Errors and pending
 human decisions retain a visible attention cue when conversation is collapsed.
 The composer groups text, attachments and send; interruption appears while running.
+Model selection opens a dropdown with the current choice marked, direct selection,
+keyboard navigation and bounded scrolling. Opening the list never changes the
+model. Long model names truncate while keeping Send within the smallest pane.
+The result pane keeps its preview visible beneath a compact activity strip.
+Show observable agent actions and the latest detected file change; details expand
+into a bounded list. Waiting for the person, interruption and disconnection must
+remain explicit. Do not invent percentages or equate a finished turn with a
+validated result. Unknown activity falls back to a plain working state.
 
 Conversation, Result, Conversations and Agreement are all movable internal windows.
 Drag their title bars; all four edges and four corners resize in both directions.
@@ -59,8 +67,12 @@ viewport scaling. Native GPUI Kit controls and Lucide/vector icons stay interact
 
 ## Interface language
 
-Explain the purpose of each area and the next useful action in short, concrete
-Portuguese. Empty result panes explain that the creation preview will appear there;
+Explain the purpose of each area and the next useful action in short, concrete,
+plain language for non-developers (natural US English and Brazilian Portuguese).
+The interface is bilingual: every visible string is written once at its call site
+with `tr!("English", "Português")` or `tf!(...)` for formatted text, English first.
+Never add a user-visible literal without both languages; text sent to the agent
+stays English-only. Empty result panes explain that the creation preview will appear there;
 the conversation invites the person to describe their intended result. Loading,
 connection and error labels describe the actual state. Do not use motivational
 slogans, poetic metaphors or narrative filler in place of an explanation.
@@ -78,6 +90,5 @@ contrast and scroll controls must remain usable at supported viewport sizes and
 DPI. Native render tests establish pixels under their test conditions; installed
 journeys and independent human acceptance remain distinct checks.
 
-No Opala, Brasa, botanical, web/CSS or alternative design implementation is retained.
-A new direction requires an explicit product decision and removal of superseded
-assets/consumers in the same change.
+Changes to visual direction require an explicit product decision and removal of
+superseded assets and consumers in the same change.

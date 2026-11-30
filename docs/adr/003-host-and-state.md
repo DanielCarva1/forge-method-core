@@ -16,6 +16,24 @@ Expose one work-record tool. Keep model/tool execution and actual permissions
 with the host. Show permission requests and transmit explicit human decisions.
 Questions use the host protocol; async replies reuse ordinary durable submission.
 
+Updated 2026-10-31: the maintainer requires both installed agents and API providers,
+including Claude, OpenRouter, DeepSeek and Kimi. Keep Codex's adapter and add ACP v1
+for Claude Agent ACP and OpenCode. OpenCode remains the execution host for API
+connections; Forge does not add its own model/tool loop. Its native connection
+editor selects the host/provider/model, and Windows Credential Manager stores
+keys supplied by the person. No key belongs in preferences or work records.
+The work-record tool is exposed to these agents through a bound stdio MCP bridge.
+
+Sessions add an optional host identity; legacy sessions default to Codex. A
+connection mismatch blocks resume and asks for the original connection or a new
+conversation. ACP v1 history replay does not establish the insertion boundary and
+inactive-thread evidence used by the Codex adapter. After an unknown ACP send,
+keep the pending marker for explicit human resolution even when replay succeeds.
+Never guess acceptance or automatically resend. Permission replies select only
+allow-once/reject-once, or cancellation; client filesystem/terminal capabilities
+are not advertised. Execution and actual permission enforcement remain with the
+installed agent. Model/provider changes need ordinary adapter compatibility work.
+
 Persist product records in SQLite through rusqlite. Save revised objectives,
 done-when criteria and delivery together in one transaction with optimistic
 revision checks. Save drafts, references and uncertain-send state separately.

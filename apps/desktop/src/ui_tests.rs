@@ -3,13 +3,260 @@ use core::prelude::v1::test;
 use serde_json::json;
 
 #[gpui_kit::test]
+fn activity_updates_preserve_preview_draft_and_handle_interruption(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+    store.create(dir.path(), "Visible work").unwrap();
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    cx.update(gpui_kit::init);
+    let mut view = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let forge = cx.new(|cx| Forge::new(dir.path().into(), store.clone(), runtime, window, cx));
+        view = Some(forge.clone());
+        gpui_kit::base::Root::new(forge, window, cx)
+    });
+    let view = view.unwrap();
+    let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    visual.simulate_resize(size(px(1600.), px(1000.)));
+    visual.update(|window,cx| view.update(cx,|this,cx| {
+        this.ready = true;
+        this.commands = Some(tx);
+        this.input.update(cx,|s,cx|s.set_value("My draft",window,cx));
+        this.result().update(cx,|result,cx| {
+            result.preview = preview::Preview::text("Existing result".into(),"Keep visible".into());
+            cx.notify();
+        });
+        this.protocol_event(json!({"method":"turn/started","params":{"turn":{"id":"turn"}}}));
+        this.protocol_event(json!({"method":"item/started","params":{"item":{"id":"edit","type":"fileChange","changes":[{"path":"index.html"}]}}}));
+        this.publish(cx);
+    }));
+    let settle = |visual: &mut VisualTestContext| {
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.run_until_parked();
+    };
+    settle(visual);
+    assert!(visual.debug_bounds("result-activity").is_some());
+    let toggle = visual.debug_bounds("activity-toggle").unwrap().center();
+    visual.simulate_click(toggle, Modifiers::default());
+    settle(visual);
+    assert!(visual.debug_bounds("activity-details").is_some());
+    visual.update(|_,cx| view.update(cx,|this,cx| {
+        this.protocol_event(json!({"method":"forge/toolActivity","params":{"toolCallId":"test","kind":"execute","status":"in_progress"}}));
+        this.protocol_event(json!({"method":"forge/permission","params":{"id":"p","request":{"reason":"Needs approval"}}}));
+        this.publish(cx);
+        assert!(this.result().read(cx).activity_waiting);
+        assert_eq!(this.result().read(cx).activity.headline(),"Running a command");
+        this.protocol_event(json!({"method":"item/completed","params":{"item":{"id":"edit","type":"fileChange","status":"completed"}}}));
+        this.protocol_event(json!({"method":"turn/completed","params":{"turn":{"status":"interrupted"}}}));
+        this.publish(cx);
+        let result = this.result();
+        let result = result.read(cx);
+        assert!(matches!(&result.preview.content,preview::Content::Text(s) if s=="Keep visible"));
+        assert!(result.activity.phase==activity::Phase::Interrupted);
+        assert!(result.activity.entries[0].status==activity::Status::Completed);
+        assert!(result.activity.entries[1].status==activity::Status::Unconfirmed);
+        assert!(!result.activity_waiting);
+        assert_eq!(this.input.read(cx).value().as_ref(),"My draft");
+    }));
+    for dimensions in [(1600., 1000.), (800., 600.)] {
+        visual.simulate_resize(size(px(dimensions.0), px(dimensions.1)));
+        visual.update(|_, cx| {
+            view.update(cx, |this, cx| {
+                this.layout.panes[1].rect = [0.2, 0., 0.01, 0.01];
+                this.layout.raise(1);
+                cx.notify();
+            })
+        });
+        settle(visual);
+        let pane = visual.debug_bounds("pane-1").unwrap();
+        let details = visual.debug_bounds("activity-details").unwrap();
+        let preview = visual.debug_bounds("preview-content").unwrap();
+        assert!(details.size.height <= px(120.));
+        assert!(
+            preview.size.height > px(40.) && preview.bottom() <= pane.bottom(),
+            "Activity must leave the existing preview visible"
+        );
+    }
+    visual.update(|window, cx| {
+        view.update(cx, |this, cx| {
+            let work = store.create(dir.path(), "Another work").unwrap();
+            this.select(work, window, cx);
+            this.publish(cx);
+            assert!(this.result().read(cx).activity.entries.is_empty());
+            assert!(this.result().read(cx).activity.phase == activity::Phase::Idle);
+        })
+    });
+    assert!(
+        commands.try_recv().is_err(),
+        "Watching activity must not issue agent commands"
+    );
+}
+
+#[gpui_kit::test]
+fn model_dropdown_selects_directly_without_sending_or_losing_drafts(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+    store.create(dir.path(), "Model selection").unwrap();
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    cx.update(gpui_kit::init);
+    let mut view = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let forge = cx.new(|cx| Forge::new(dir.path().into(), store.clone(), runtime, window, cx));
+        view = Some(forge.clone());
+        gpui_kit::base::Root::new(forge, window, cx)
+    });
+    let view = view.unwrap();
+    let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    visual.simulate_resize(size(px(1600.), px(1000.)));
+    visual.update(|window, cx| {
+        view.update(cx, |this, cx| {
+            this.ready = true;
+            this.models = vec!["provider/first".into(), "provider/second".into()];
+            this.model = Some("provider/second".into());
+            this.commands = Some(tx);
+            this.input
+                .update(cx, |input, cx| input.set_value("My draft", window, cx));
+            cx.notify();
+        })
+    });
+    let settle = |visual: &mut VisualTestContext| {
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.run_until_parked();
+    };
+    let press = |visual: &mut VisualTestContext, keys: &str| {
+        for key in keys.split_whitespace() {
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            let keystroke = Keystroke::parse(key).unwrap();
+            visual.simulate_event(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            visual.simulate_event(KeyUpEvent { keystroke });
+        }
+    };
+    let open = |visual: &mut VisualTestContext| {
+        settle(visual);
+        let trigger = visual.debug_bounds("model-picker").unwrap().center();
+        visual.simulate_click(trigger, Modifiers::default());
+        settle(visual);
+        assert!(
+            visual.debug_bounds("model-menu").is_some(),
+            "Click must open a model list"
+        );
+    };
+    open(visual);
+    visual.update(|_, cx| assert_eq!(view.read(cx).model.as_deref(), Some("provider/second")));
+    press(visual, "escape");
+    settle(visual);
+    assert!(visual.debug_bounds("model-menu").is_none());
+    visual.update(|_, cx| assert_eq!(view.read(cx).model.as_deref(), Some("provider/second")));
+    open(visual);
+    press(visual, "down down enter");
+    settle(visual);
+    visual.update(|_, cx| assert_eq!(view.read(cx).model.as_deref(), Some("provider/first")));
+    assert!(visual.debug_bounds("model-menu").is_none());
+    open(visual);
+    press(visual, "down enter");
+    settle(visual);
+    visual.update(|_, cx| assert!(view.read(cx).model.is_none(), "Default must be selectable"));
+    open(visual);
+    let outside = visual.debug_bounds("composer").unwrap().origin + point(px(4.), px(4.));
+    visual.simulate_click(outside, Modifiers::default());
+    settle(visual);
+    assert!(
+        visual.debug_bounds("model-menu").is_none(),
+        "Outside click dismisses the list"
+    );
+    visual.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.busy = true;
+            cx.notify();
+        })
+    });
+    settle(visual);
+    let trigger = visual.debug_bounds("model-picker").unwrap().center();
+    visual.simulate_click(trigger, Modifiers::default());
+    settle(visual);
+    assert!(
+        visual.debug_bounds("model-menu").is_none(),
+        "Busy selector stays disabled"
+    );
+    visual.update(|_, cx| {
+        assert!(view.read(cx).model.is_none());
+        assert_eq!(view.read(cx).input.read(cx).value().as_ref(), "My draft");
+    });
+    assert!(
+        commands.try_recv().is_err(),
+        "Choosing a model must not send a message"
+    );
+    visual.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.busy = false;
+            this.models = (0..40)
+                .map(|i| format!("provider/a-very-long-model-name-for-small-panels-{i:02}"))
+                .collect();
+            this.model = this.models.last().cloned();
+            this.layout.panes[0].rect = [0., 0., 0.01, 0.9];
+            this.layout.raise(0);
+            cx.notify();
+        })
+    });
+    settle(visual);
+    let pane = visual.debug_bounds("pane-0").unwrap();
+    let trigger = visual.debug_bounds("model-picker").unwrap();
+    let send = visual.debug_bounds("composer-send").unwrap();
+    assert!(
+        trigger.right() <= send.left(),
+        "Long model names must leave room for Send"
+    );
+    assert!(
+        send.right() < pane.right(),
+        "Send must stay inside the minimum-width pane: pane={pane:?}, trigger={trigger:?}, send={send:?}"
+    );
+    open(visual);
+    let menu = visual.debug_bounds("model-menu").unwrap();
+    assert!(
+        menu.size.height <= px(340.),
+        "Long model lists must scroll within a bounded menu"
+    );
+    press(
+        visual,
+        &std::iter::repeat_n("down", 41)
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
+    press(visual, "enter");
+    settle(visual);
+    visual.update(|_, cx| assert_eq!(view.read(cx).model, view.read(cx).models.last().cloned()));
+    open(visual);
+    visual.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.busy = true;
+            this.publish(cx);
+        })
+    });
+    press(visual, "down enter");
+    settle(visual);
+    visual.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).model,
+            view.read(cx).models.last().cloned(),
+            "An already open menu cannot change the model during a turn"
+        )
+    });
+}
+
+#[gpui_kit::test]
 fn independent_panes_update_together_without_invalidating_siblings(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
     let work = store.create(dir.path(), "Independent views").unwrap();
     store
         .update_session(&work.id, |session| {
-            session.draft = "Rascunho preservado".into();
+            session.draft = "Preserved draft".into();
             Ok(())
         })
         .unwrap();
@@ -40,7 +287,7 @@ fn independent_panes_update_together_without_invalidating_siblings(cx: &mut Test
                 app.layout.panes[i].rect = rect;
             }
             app.input.update(cx, |input, cx| {
-                input.set_value("Rascunho preservado", window, cx)
+                input.set_value("Preserved draft", window, cx)
             });
             app.result().update(cx, |result, cx| {
                 result.preview = preview::Preview::text("Live text".into(), "Initial".into());
@@ -120,8 +367,8 @@ fn independent_panes_update_together_without_invalidating_siblings(cx: &mut Test
         assert!(matches!(&panes.result.read(cx).preview.content, preview::Content::Text(t) if t == "Preview 11"));
         assert_eq!(panes.creations.read(cx).works.len(), 14);
         assert_eq!(panes.agreement.read(cx).work.as_ref().unwrap().done_when, ["Criterion 11"]);
-        assert_eq!(panes.conversation.read(cx).input.read(cx).value().as_str(), "Rascunho preservado");
-        assert_eq!(store.session(&work.id).unwrap().draft, "Rascunho preservado");
+        assert_eq!(panes.conversation.read(cx).input.read(cx).value().as_str(), "Preserved draft");
+        assert_eq!(store.session(&work.id).unwrap().draft, "Preserved draft");
         assert!(app.busy);
     });
     visual.update(|_, cx| {
@@ -175,9 +422,8 @@ fn composer_keyboard_sends_once_and_respects_pending_interactions(cx: &mut TestA
         view.update(cx, |this, cx| {
             this.ready = true;
             this.commands = Some(tx);
-            this.input.update(cx, |input, cx| {
-                input.set_value("Primeira linha", window, cx)
-            });
+            this.input
+                .update(cx, |input, cx| input.set_value("First line", window, cx));
             this.input.focus_handle(cx).focus(window, cx);
             cx.notify();
         })
@@ -187,10 +433,10 @@ fn composer_keyboard_sends_once_and_respects_pending_interactions(cx: &mut TestA
     visual.update(|_, cx| {
         assert_eq!(
             view.read(cx).input.read(cx).value().as_ref(),
-            "Primeira linha\n"
+            "First line\n"
         )
     });
-    visual.simulate_input("Segunda linha");
+    visual.simulate_input("Second line");
     visual.run_until_parked();
     assert!(
         incoming.try_recv().is_err(),
@@ -198,14 +444,14 @@ fn composer_keyboard_sends_once_and_respects_pending_interactions(cx: &mut TestA
     );
     assert_eq!(
         store.session(&work.id).unwrap().draft,
-        "Primeira linha\nSegunda linha"
+        "First line\nSecond line"
     );
     press(visual, "enter enter");
     visual.run_until_parked();
     let Command::Send { text, .. } = incoming.try_recv().expect("Enter sends the message") else {
         panic!("Unexpected command");
     };
-    assert_eq!(text, "Primeira linha\nSegunda linha");
+    assert_eq!(text, "First line\nSecond line");
     assert!(
         incoming.try_recv().is_err(),
         "Repeated Enter cannot send while busy"
@@ -214,12 +460,12 @@ fn composer_keyboard_sends_once_and_respects_pending_interactions(cx: &mut TestA
         view.update(cx, |this, cx| {
             this.protocol_event(json!({"method":"item/completed","params":{"item":{
                 "type":"agentMessage","id":"async-choice","delivery":"async",
-                "text":"Qual tom? Acolhedor ou Festivo?",
-                "questions":[{"title":"Qual tom?","options":["Acolhedor","Festivo"]}]
+                "text":"Which tone? Warm or Festive?",
+                "questions":[{"title":"Which tone?","options":["Warm","Festive"]}]
             }}}));
             assert!(this.busy && this.reply_requested);
             this.input
-                .update(cx, |input, cx| input.set_value("Acolhedor", window, cx));
+                .update(cx, |input, cx| input.set_value("Warm", window, cx));
             this.input.focus_handle(cx).focus(window, cx);
             cx.notify();
         })
@@ -233,7 +479,7 @@ fn composer_keyboard_sends_once_and_respects_pending_interactions(cx: &mut TestA
     else {
         panic!("Unexpected command")
     };
-    assert_eq!(text, "Acolhedor");
+    assert_eq!(text, "Warm");
     assert!(
         incoming.try_recv().is_err(),
         "Async reply must not duplicate on repeated Enter"
@@ -241,8 +487,8 @@ fn composer_keyboard_sends_once_and_respects_pending_interactions(cx: &mut TestA
     visual.update(|_, cx| assert!(!view.read(cx).reply_requested));
     visual.update(|window, cx| view.update(cx, |this, cx| {
         this.busy = false;
-        this.question.push_back(("q".into(), questions::parse(&json!({"threadId":"t","turnId":"u","questions":[{"id":"style","header":"Estilo","question":"Qual estilo?","options":null}]})).unwrap()));
-        this.input.update(cx, |input, cx| input.set_value("Ainda tenho uma resposta pendente", window, cx));
+        this.question.push_back(("q".into(), questions::parse(&json!({"threadId":"t","turnId":"u","questions":[{"id":"style","header":"Style","question":"Which style?","options":null}]})).unwrap()));
+        this.input.update(cx, |input, cx| input.set_value("I still have a pending answer", window, cx));
         this.input.focus_handle(cx).focus(window, cx);
         cx.notify();
     }));
@@ -270,7 +516,7 @@ fn composer_keyboard_sends_once_and_respects_pending_interactions(cx: &mut TestA
         view.update(cx, |this, cx| {
             this.importing = None;
             this.input
-                .update(cx, |input, cx| input.set_value("Pelo botão", window, cx));
+                .update(cx, |input, cx| input.set_value("By button", window, cx));
             this.input.focus_handle(cx).focus(window, cx);
             cx.notify();
         })
@@ -282,7 +528,7 @@ fn composer_keyboard_sends_once_and_respects_pending_interactions(cx: &mut TestA
     else {
         panic!("Unexpected command");
     };
-    assert_eq!(text, "Pelo botão");
+    assert_eq!(text, "By button");
     assert!(incoming.try_recv().is_err());
 }
 
@@ -349,7 +595,7 @@ fn embedded_history_image_renders_and_opens_without_http(cx: &mut TestAppContext
             "Repaint reuses the decoded asset"
         );
         let preview = view.read(cx);
-        assert_eq!(preview.preview(cx).title, "Imagem da conversa");
+        assert_eq!(preview.preview(cx).title, "Image from the conversation");
         assert!(matches!(
             preview.preview(cx).content,
             preview::Content::Image(_)
@@ -497,7 +743,7 @@ fn native_history_and_import_keep_input_responsive() -> Result<()> {
             this.ready = true;
             this.messages = (0..2000).map(|i| Message {
                 id: format!("m{i}"), role: "agent",
-                text: format!("Mensagem **{i}**: uma criação sendo revisada."), incomplete: false,
+                text: format!("Message **{i}**: a creation being revised."), incomplete: false,
                 images: if i % 50 == 0 { vec![reference.to_string_lossy().into_owned()] } else { vec![] },
             }).collect();
             this.scroll.reset(2000);
@@ -527,7 +773,7 @@ fn native_history_and_import_keep_input_responsive() -> Result<()> {
                 }
                 handle.update(cx, |_, window, cx| {
                     view.update(cx, |this, cx| {
-                        this.input.update(cx, |input, cx| input.set_value("Rascunho ", window, cx));
+                        this.input.update(cx, |input, cx| input.set_value("Draft ", window, cx));
                         this.input.focus_handle(cx).focus(window, cx);
                     });
                     window.draw(cx).clear(cx);
@@ -556,7 +802,7 @@ fn native_history_and_import_keep_input_responsive() -> Result<()> {
                 let import_ms = importing.elapsed().as_secs_f64() * 1000.;
                 if let Some(error) = view.read_with(cx, |this, _| this.error.clone()) { return Err(error); }
                 let session = store.session(&work.id).map_err(|e| e.to_string())?;
-                let expected = format!("Rascunho {}", "x".repeat(input_draw_ms.len()));
+                let expected = format!("Draft {}", "x".repeat(input_draw_ms.len()));
                 if !typed_during_import || input_draw_ms.is_empty() || session.draft != expected {
                     return Err(format!("Typing during import was not preserved: {:?}", session.draft));
                 }
@@ -656,6 +902,7 @@ fn native_preview_renders_assets_refreshes_and_hides() {
                     handle.update(cx, |_, window, cx| -> Result<(), String> {
                         let forge = view.read(cx);
                         assert!(forge.busy, "Preview must update before turn completion");
+                        assert!(forge.preview(cx).last_change.is_some(), "Existing watchers must expose actual file changes while updating the preview");
                         assert!(forge.work.as_ref().unwrap().delivery.is_none(), "No delivery required for live preview");
                         let panes = forge.panes.as_ref().unwrap();
                         assert!(!panes.conversation.read(cx).messages.is_empty(), "Conversation stream stalled during HTML refresh");
@@ -790,12 +1037,12 @@ fn native_preview_renders_assets_refreshes_and_hides() {
 fn markdown_windows_drive_links_open_the_same_file_as_delivery_paths() {
     let root = Path::new("D:/project");
     assert_eq!(
-        local_artifact_path(root, "/C:/files/convite.txt"),
-        PathBuf::from("C:/files/convite.txt")
+        local_artifact_path(root, "/C:/files/invite.txt"),
+        PathBuf::from("C:/files/invite.txt")
     );
     assert_eq!(
-        local_artifact_path(root, "convite.txt"),
-        root.join("convite.txt")
+        local_artifact_path(root, "invite.txt"),
+        root.join("invite.txt")
     );
 }
 
@@ -853,7 +1100,7 @@ fn long_permission_keeps_decisions_and_composer_visible(cx: &mut TestAppContext)
                     this.permission.push_back((
                         selector.into(),
                         format!(
-                            "Criar o convite nesta pasta.\n\n```powershell\n{}\n```",
+                            "Create the invitation in this folder.\n\n```powershell\n{}\n```",
                             "Write-Output 'A long command with file contents and validation'\n"
                                 .repeat(200)
                         ),
@@ -904,6 +1151,188 @@ fn long_permission_keeps_decisions_and_composer_visible(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+fn connection_notices_preserve_composer_and_distinguish_existing_sessions(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+    let work = store.create(dir.path(), "Connection layout").unwrap();
+    let reference = dir.path().join("reference.txt");
+    std::fs::write(&reference, "Preserved reference").unwrap();
+    store
+        .update_session(&work.id, |s| {
+            s.pending = Some("A very long uncertain request. ".repeat(500));
+            s.draft = "Long draft\n".repeat(50);
+            s.attachments = vec![reference.to_string_lossy().into_owned()];
+            Ok(())
+        })
+        .unwrap();
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    cx.update(gpui_kit::init);
+    let mut view = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let forge = cx.new(|cx| Forge::new(dir.path().into(), store.clone(), runtime, window, cx));
+        view = Some(forge.clone());
+        gpui_kit::base::Root::new(forge, window, cx)
+    });
+    let view = view.unwrap();
+    let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    visual.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.commands = Some(tx);
+            this.error = Some("A detailed connection failure. ".repeat(300));
+            cx.notify();
+        })
+    });
+    for established in [false, true] {
+        store
+            .update_session(&work.id, |s| {
+                s.thread = established.then(|| "existing-thread".into());
+                Ok(())
+            })
+            .unwrap();
+        for (width, height, compact) in [
+            (1600., 1000., false),
+            (1280., 850., false),
+            (900., 700., true),
+        ] {
+            visual.simulate_resize(size(px(width), px(height)));
+            visual.update(|_, cx| {
+                view.update(cx, |this, cx| {
+                    if compact {
+                        this.layout.panes[0].rect = [0., 0., 0.85, 0.4];
+                    }
+                    this.publish(cx);
+                    cx.notify();
+                })
+            });
+            visual.run_until_parked();
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            let pane = visual.debug_bounds("pane-0").unwrap();
+            let composer = visual.debug_bounds("composer").unwrap();
+            let notices = visual.debug_bounds("conversation-notices").unwrap();
+            assert_eq!(
+                visual.debug_bounds("connection-setup").is_some(),
+                !established
+            );
+            assert!(composer.top() > pane.top() + px(52.));
+            assert!(
+                composer.bottom() < pane.bottom(),
+                "{width}x{height}, established={established}: composer={composer:?}, pane={pane:?}, notices={notices:?}"
+            );
+            assert!(composer.left() >= pane.left() && composer.right() <= pane.right());
+            assert!(
+                notices.size.height > px(0.) && notices.bottom() <= composer.top() + px(1.),
+                "{width}x{height}, established={established}: notices={notices:?}, composer={composer:?}"
+            );
+            visual.simulate_click(
+                point(composer.left() + px(24.), composer.top() + px(20.)),
+                Modifiers::default(),
+            );
+            let before = store.session(&work.id).unwrap().draft.len();
+            visual.simulate_input("draft");
+            visual.run_until_parked();
+            assert_eq!(store.session(&work.id).unwrap().draft.len(), before + 5);
+            assert!(
+                commands.try_recv().is_err(),
+                "Layout and editing cannot replay an uncertain send"
+            );
+            assert!(store.session(&work.id).unwrap().pending.is_some());
+        }
+    }
+    visual.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.error = None;
+            this.login = Some((
+                "https://auth.openai.com/codex/device".into(),
+                "example".into(),
+            ));
+            cx.notify();
+        })
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    let cancel = visual.debug_bounds("login-cancel").unwrap().center();
+    visual.simulate_click(cancel, Modifiers::default());
+    visual.run_until_parked();
+    assert!(matches!(commands.try_recv().unwrap(), Command::CancelLogin));
+    visual.update(|_, cx| assert!(view.read(cx).login.is_none()));
+    assert!(store.session(&work.id).unwrap().draft.contains("draft"));
+    assert!(store.session(&work.id).unwrap().pending.is_some());
+    visual.simulate_resize(size(px(1600.), px(1000.)));
+    visual.update(|window, cx| {
+        view.update(cx, |this, cx| {
+            this.layout.maximized = Some(0);
+            this.open_connection(window, cx);
+            let editor = this.connection_editor.as_ref().unwrap();
+            editor
+                .executable
+                .update(cx, |s, cx| s.set_value("previous-agent.exe", window, cx));
+            editor
+                .key
+                .update(cx, |s, cx| s.set_value("test-not-a-real-key", window, cx));
+            cx.notify();
+        })
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(visual.debug_bounds("connection-editor").is_some());
+    let api_choice = visual.debug_bounds("connection-api").unwrap().center();
+    visual.simulate_click(api_choice, Modifiers::default());
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        let editor = view.read(cx).connection_editor.as_ref().unwrap();
+        assert!(editor.selected.agent == forge_desktop::connection::Agent::Api);
+        assert!(editor.executable.read(cx).value().is_empty());
+        assert!(editor.key.read(cx).value().is_empty());
+    });
+    assert!(
+        visual.debug_bounds("composer").unwrap().bottom()
+            < visual.debug_bounds("pane-0").unwrap().bottom()
+    );
+    visual
+        .update(|window, cx| view.update(cx, |this, cx| this.apply_connection(false, window, cx)));
+    visual.update(|_, cx| {
+        assert!(
+            view.read(cx).connection_editor.is_some(),
+            "Invalid API configuration must remain editable"
+        );
+        assert!(
+            view.read(cx).appearance["connection"].is_null(),
+            "An incomplete API setup cannot replace the previous connection"
+        );
+    });
+    assert!(commands.try_recv().is_err());
+    assert!(store.session(&work.id).unwrap().pending.is_some());
+    let unavailable = dir.path().join("not-an-agent.exe");
+    std::fs::write(&unavailable, b"Not an executable").unwrap();
+    visual.update(|window, cx| {
+        view.update(cx, |this, cx| {
+            let editor = this.connection_editor.as_mut().unwrap();
+            editor.selected.agent = forge_desktop::connection::Agent::Codex;
+            editor.executable.update(cx, |s, cx| {
+                s.set_value(unavailable.to_string_lossy().to_string(), window, cx)
+            });
+            this.apply_connection(true, window, cx);
+            let new = this.work.as_ref().unwrap();
+            assert_ne!(new.id, work.id);
+            assert_eq!(
+                new.root, work.root,
+                "A new agent conversation keeps the project files in place"
+            );
+            this.disconnect();
+        })
+    });
+    assert!(
+        store.session(&work.id).unwrap().pending.is_some(),
+        "Changing connections cannot resolve an older uncertain send"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&reference).unwrap(),
+        "Preserved reference"
+    );
+    visual.update(|window, _| window.remove_window());
+}
+
+#[gpui_kit::test]
 fn concurrent_interactions_remain_available_until_their_own_resolution(cx: &mut TestAppContext) {
     with_forge(cx, |this, _, _| {
         for id in ["1", "2"] {
@@ -938,10 +1367,10 @@ fn host_failure_guidance_preserves_uncertain_send_and_never_resubmits(cx: &mut T
         this.protocol_event(json!({"method":"error","params":{"willRetry":true,"error":{"message":"retrying","codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":503}}}}}));
         assert!(this.busy);
         assert!(this.error.is_none());
-        assert!(this.status.contains("não é necessário reenviar"));
+        assert!(this.status.contains("no need to resend"));
         this.protocol_event(json!({"method":"turn/completed","params":{"turn":{"status":"failed","error":{"message":"limit","codexErrorInfo":"usageLimitExceeded"}}}}));
         assert!(!this.busy);
-        assert!(this.error.as_ref().unwrap().contains("limite de uso"));
+        assert!(this.error.as_ref().unwrap().contains("usage limit"));
         let reason = this.error.clone();
         this.protocol_event(json!({"method":"forge/disconnected"}));
         assert_eq!(
@@ -978,7 +1407,11 @@ fn cancel_before_connection_does_not_send_later_or_discard_draft(cx: &mut TestAp
 fn floating_windows_move_resize_reset_and_preserve_drafts(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
-    let work = store.create(dir.path(), "Theme test").unwrap();
+    // As in production, the project lives below the data folder, so saving
+    // preferences/layout is not reported as a project change.
+    let project = dir.path().join("Projects").join("theme-test");
+    std::fs::create_dir_all(&project).unwrap();
+    let work = store.create(&project, "Theme test").unwrap();
     store
         .update_session(&work.id, |s| {
             s.draft = "Keep my idea".into();
@@ -1365,7 +1798,7 @@ fn attachment_import_keeps_origin_draft_and_rejects_partial_batches(cx: &mut Tes
                 !this.close_after_import,
                 "An import failure keeps the window open for recovery"
             );
-            assert!(this.error.as_ref().unwrap().contains("Nenhum arquivo"));
+            assert!(this.error.as_ref().unwrap().contains("None of the files"));
         })
     });
     assert_eq!(
@@ -1475,16 +1908,16 @@ fn capture_themes(transient: bool) {
                             let _ = handle.update(cx, |_, window, cx| view.update(cx, |this, cx| {
                                 this.ready = loading;
                                 this.busy = loading;
-                                this.status = if loading { "Trabalhando…" } else { "Conexão interrompida" }.into();
-                                this.error = (!loading).then(|| "A conexão com o serviço falhou. Confira sua conexão e reconecte para verificar o histórico antes de reenviar; parte do trabalho pode já ter sido feita.".into());
+                                this.status = if loading { "Working…" } else { "Connection lost" }.into();
+                                this.error = (!loading).then(|| "The connection to the service failed. Check your connection and reconnect to check the history before sending again; some of the work may already have been done.".into());
                                 this.result().update(cx, |result, _| result.preview = preview::Preview::default());
                                 this.result().update(cx, |result, cx| {
-                                result.preview.title = "convite.html".into();
-                                result.preview.reference = Some(dir.path().join("convite.html").to_string_lossy().into_owned());
-                                result.preview.content = if loading { preview::Content::Loading } else { preview::Content::Error("Não foi possível abrir convite.html. Confira se o arquivo ainda existe e use Atualizar para tentar novamente.".into()) };
+                                result.preview.title = "invite.html".into();
+                                result.preview.reference = Some(dir.path().join("invite.html").to_string_lossy().into_owned());
+                                result.preview.content = if loading { preview::Content::Loading } else { preview::Content::Error("Couldn't open invite.html. Check that the file still exists and use Refresh to try again.".into()) };
                                     cx.notify();
                                 });
-                                this.input.update(cx, |input, cx| input.set_value("Quero continuar de onde paramos.", window, cx));
+                                this.input.update(cx, |input, cx| input.set_value("I want to pick up where we left off.", window, cx));
                                 cx.notify();
                             }));
                             for _ in 0..10 {
@@ -1530,8 +1963,8 @@ fn capture_themes(transient: bool) {
                         let reference = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("design/materials/mare-glass.png");
                         let _ = handle.update(cx, |_, _, cx| view.update(cx, |this,cx| {
                             this.messages = vec![
-                                Message { id: "visual-user".into(), role: "user", text: "Vamos usar esta luz como referência para a criação.".into(), incomplete: false, images: vec![reference.to_string_lossy().into_owned()] },
-                                Message { id: "visual-agent".into(), role: "assistant", text: "A luz atravessa o vidro e dá profundidade ao espaço. Podemos manter essa atmosfera e deixar o conteúdo respirar.".into(), incomplete: false, images: vec![] },
+                                Message { id: "visual-user".into(), role: "user", text: "Let's use this light as a reference for the creation.".into(), incomplete: false, images: vec![reference.to_string_lossy().into_owned()] },
+                                Message { id: "visual-agent".into(), role: "assistant", text: "The light passes through the glass and gives the space depth. We can keep that atmosphere and let the content breathe.".into(), incomplete: false, images: vec![] },
                             ];
                             this.open_reference(&reference.to_string_lossy(),cx);
                         }));

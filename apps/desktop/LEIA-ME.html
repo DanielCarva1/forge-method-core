@@ -2,11 +2,16 @@
 <html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Começar no Forge</title>
 <style>body{max-width:46rem;margin:4rem auto;padding:0 1.5rem;background:#f7f2e8;color:#212a2b;font:18px/1.65 system-ui}h1,h2{line-height:1.2}a{color:#126572}code{font-size:.85em}li{margin:.5em 0}</style>
+<p><a href="README.html">English version</a></p>
 <h1>Como usar o Forge</h1>
 <p>Abra <strong>Forge Native</strong> pelo menu Iniciar e conte o que você quer criar. Pode ser uma ideia incompleta: o agente ajuda a decidir como o resultado deve ficar.</p>
-<h2>Conectar sua conta</h2>
-<p>Esta versão usa o agente Codex. Se ele ainda não estiver instalado, escolha <strong>Instalar Codex</strong> no Forge e siga o instalador oficial. Volte ao Forge e escolha <strong>Conectar conta</strong>. A autenticação acontece no site da OpenAI; nunca escreva sua senha na conversa.</p>
-<p>O uso da IA segue a disponibilidade e os limites da sua conta. O Forge não inclui uma assinatura. Se o agente estiver instalado em outro local, use <strong>Escolher executável</strong> para localizar <code>codex.exe</code>.</p>
+<h2>Se o Windows avisar ao instalar</h2>
+<p>O instalador ainda não é assinado digitalmente, então o Windows SmartScreen pode mostrar “O Windows protegeu seu computador”. Escolha <strong>Mais informações</strong> e depois <strong>Executar assim mesmo</strong>.</p>
+<h2>Escolher uma conexão</h2>
+<p>Use <strong>Configurar conexão</strong>, no cabeçalho da conversa, para escolher <strong>Codex</strong>, <strong>Claude Code</strong> ou <strong>API com chave</strong>. O agente escolhido precisa estar instalado.</p>
+<ul><li><strong>Codex:</strong> usa sua conta conectada ao Codex. No primeiro acesso, <strong>Conectar conta</strong> abre a entrada oficial. Nunca escreva sua senha na conversa.</li><li><strong>Claude Code:</strong> usa o adaptador <a href="https://github.com/agentclientprotocol/claude-agent-acp">Claude Agent ACP</a> e sua autenticação no agente. Instalações npm requerem Node.js.</li><li><strong>API com chave:</strong> requer <a href="https://opencode.ai">OpenCode</a>. Escolha Claude/Anthropic, OpenRouter, DeepSeek ou Kimi, informe o identificador do modelo e a chave. A chave fica no Gerenciador de Credenciais do Windows; deixe o campo vazio para manter a chave salva.</li></ul>
+<p>Se a detecção não encontrar o agente, use <strong>Escolher agente instalado</strong> para localizar seu executável ou o script JavaScript do adaptador. <strong>Salvar e conectar</strong> usa a conexão na conversa atual quando compatível; <strong>Usar em nova conversa</strong> preserva a anterior e começa outra na mesma pasta do projeto. Conversas de agentes diferentes não são misturadas.</p>
+<p>O uso da IA segue os limites e a cobrança da conta ou do provedor. O Forge não inclui assinatura nem créditos.</p>
 <h2>Criar e revisar</h2>
 <p>Na conversa, <strong>Enter</strong> envia a mensagem e <strong>Shift+Enter</strong> insere uma nova linha. Use <strong>Tab</strong> para navegar entre os controles.</p>
 <ul><li>Arraste uma imagem ou use Ctrl+V para adicionar uma referência à conversa.</li><li>Veja o resultado à direita. Escolha um arquivo da entrega para visualizá-lo; páginas web, imagens e texto têm prévia interna.</li><li>Peça mudanças pela conversa. Arquivos locais abertos na prévia acompanham as alterações; o botão Atualizar também permite recarregá-los.</li><li>Use <strong>Abrir fora do Forge</strong> ou <strong>Arquivos do projeto</strong> para usar a criação em outros aplicativos.</li><li>Arraste ou redimensione os painéis; recolha a lista de conversas para dar espaço à criação. Os temas ficam no ícone de aparência.</li></ul>

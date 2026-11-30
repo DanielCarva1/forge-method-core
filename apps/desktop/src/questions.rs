@@ -1,4 +1,5 @@
 //! The supported Codex question request, not an execution-approval interface.
+use crate::tr;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -29,7 +30,12 @@ pub struct OptionChoice {
 }
 
 pub type Answers = HashMap<String, String>;
-pub const STALE: &str = "Esta pergunta já foi encerrada. Confira a conversa antes de continuar.";
+pub fn stale() -> &'static str {
+    tr!(
+        "This question was already closed. Check the conversation before continuing.",
+        "Esta pergunta já foi encerrada. Confira a conversa antes de continuar."
+    )
+}
 
 fn bounded(text: &str, max: usize) -> bool {
     !text.trim().is_empty() && text.len() <= max && !text.contains('\0')
@@ -73,14 +79,20 @@ pub fn response(request: &Questions, answers: Answers) -> Result<Value, &'static
     if answers.len() != request.questions.len()
         || answers.values().map(String::len).sum::<usize>() > 24000
     {
-        return Err("Responda às perguntas antes de enviar.");
+        return Err(tr!(
+            "Answer the questions before sending.",
+            "Responda às perguntas antes de enviar."
+        ));
     }
     let mut result = serde_json::Map::new();
     for question in &request.questions {
         let answer = answers
             .get(&question.id)
             .filter(|answer| bounded(answer, 8000))
-            .ok_or("Responda às perguntas antes de enviar.")?;
+            .ok_or(tr!(
+                "Answer the questions before sending.",
+                "Responda às perguntas antes de enviar."
+            ))?;
         result.insert(question.id.clone(), serde_json::json!({"answers":[answer]}));
     }
     Ok(serde_json::json!({"answers":result}))
@@ -91,7 +103,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     fn fixture() -> Value {
-        json!({"threadId":"thread","turnId":"turn","questions":[{"id":"style","header":"Estilo","question":"Qual estilo?","options":[{"label":"Claro","description":"Leve"}]}]})
+        json!({"threadId":"thread","turnId":"turn","questions":[{"id":"style","header":"Style","question":"Which style?","options":[{"label":"Light","description":"Airy"}]}]})
     }
     #[test]
     fn questions_are_bounded_and_never_collect_secrets() {
@@ -111,14 +123,14 @@ mod tests {
     fn only_complete_explicit_answers_are_protocol_responses() {
         let request = parse(&fixture()).unwrap();
         assert!(response(&request, HashMap::new()).is_err());
-        assert!(response(&request, HashMap::from([("wrong".into(), "Claro".into())])).is_err());
+        assert!(response(&request, HashMap::from([("wrong".into(), "Light".into())])).is_err());
         assert_eq!(
             response(
                 &request,
-                HashMap::from([("style".into(), "Meu próprio estilo".into())])
+                HashMap::from([("style".into(), "My own style".into())])
             )
             .unwrap(),
-            json!({"answers":{"style":{"answers":["Meu próprio estilo"]}}})
+            json!({"answers":{"style":{"answers":["My own style"]}}})
         );
     }
 }

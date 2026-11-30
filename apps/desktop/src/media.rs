@@ -4,19 +4,37 @@ use forge_desktop::attachments::is_image;
 pub(super) fn embedded_image(reference: &str) -> Result<Arc<Image>> {
     anyhow::ensure!(
         reference.len() <= 24 * 1024 * 1024,
-        "Imagem grande demais para a conversa."
+        tr!(
+            "Image is too large for the conversation.",
+            "Imagem grande demais para a conversa."
+        )
     );
-    let data = data_url::DataUrl::process(reference)
-        .map_err(|_| anyhow::anyhow!("Referência de imagem inválida."))?;
+    let data = data_url::DataUrl::process(reference).map_err(|_| {
+        anyhow::anyhow!(tr!(
+            "Invalid image reference.",
+            "Referência de imagem inválida."
+        ))
+    })?;
     anyhow::ensure!(
         data.mime_type().type_ == "image",
-        "A referência não é uma imagem."
+        tr!(
+            "That reference isn't an image.",
+            "A referência não é uma imagem."
+        )
     );
-    let (bytes, _) = data
-        .decode_to_vec()
-        .map_err(|_| anyhow::anyhow!("Não foi possível ler a imagem da conversa."))?;
+    let (bytes, _) = data.decode_to_vec().map_err(|_| {
+        anyhow::anyhow!(tr!(
+            "Couldn't read the image from the conversation.",
+            "Não foi possível ler a imagem da conversa."
+        ))
+    })?;
     let format = ImageFormat::from_mime_type(image::guess_format(&bytes)?.to_mime_type())
-        .ok_or_else(|| anyhow::anyhow!("Formato de imagem não suportado."))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!(tr!(
+                "Unsupported image format.",
+                "Formato de imagem não suportado."
+            ))
+        })?;
     Ok(Arc::new(Image::from_bytes(format, bytes)))
 }
 
@@ -68,17 +86,27 @@ fn import(data: &Path, id: &str, sources: Vec<Source>, store: &Store) -> Result<
         std::fs::create_dir(&folder)?;
         let path = match source {
             Source::File(source) => {
-                anyhow::ensure!(source.is_file(), "Escolha arquivos para anexar.");
+                anyhow::ensure!(
+                    source.is_file(),
+                    tr!("Choose files to attach.", "Escolha arquivos para anexar.")
+                );
                 let path = folder.join(source.file_name().unwrap_or_default());
                 std::fs::copy(source, &path)?;
                 path
             }
             Source::Image(bytes) => {
                 let format = image::guess_format(&bytes)?;
-                let path = folder.join(format!("imagem-colada.{}", format.extensions_str()[0]));
+                let path = folder.join(tf!(
+                    "pasted-image.{}",
+                    "imagem-colada.{}",
+                    format.extensions_str()[0]
+                ));
                 anyhow::ensure!(
                     is_image(&path.to_string_lossy()),
-                    "Formato de imagem não suportado para colar. Salve a referência como PNG ou JPEG."
+                    tr!(
+                        "Unsupported image format for pasting. Save the reference as PNG or JPEG.",
+                        "Formato de imagem não suportado para colar. Salve a referência como PNG ou JPEG."
+                    )
                 );
                 std::fs::write(&path, bytes)?;
                 path
@@ -126,7 +154,13 @@ impl Forge {
             return;
         }
         if self.busy || self.importing.is_some() {
-            self.error = Some("Aguarde o preparo dos anexos ou o envio atual terminar.".into());
+            self.error = Some(
+                tr!(
+                    "Wait for the attachments to finish preparing, or for the current send to end.",
+                    "Aguarde o preparo dos anexos ou o envio atual terminar."
+                )
+                .into(),
+            );
             cx.notify();
             return;
         }
@@ -144,7 +178,7 @@ impl Forge {
                 this.importing = None;
                 if let Err(error) = result {
                     this.close_after_import = false;
-                    this.error = Some(format!("Não foi possível preparar os anexos. Nenhum arquivo deste lote foi adicionado: {error}"));
+                    this.error = Some(tf!("Couldn't prepare the attachments. None of the files in this batch were added: {error}", "Não foi possível preparar os anexos. Nenhum arquivo deste lote foi adicionado: {error}"));
                     this.show_pane(0, cx);
                 } else if this.close_after_import {
                     this.close_after_import = false;

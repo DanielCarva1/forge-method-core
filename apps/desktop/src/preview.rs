@@ -33,6 +33,8 @@ pub(super) struct Preview {
     shown_loading: bool,
     watch: Option<notify::RecommendedWatcher>,
     last_refresh: Instant,
+    changes: Arc<std::sync::Mutex<Option<String>>>,
+    pub last_change: Option<String>,
 }
 
 impl Default for Preview {
@@ -53,6 +55,8 @@ impl Default for Preview {
             shown_loading: false,
             watch: None,
             last_refresh: Instant::now(),
+            changes: Default::default(),
+            last_change: None,
         }
     }
 }
@@ -60,6 +64,7 @@ impl Default for Preview {
 impl Preview {
     fn watch_creation(&mut self, root: &Path) {
         let discovered = self.discovered.clone();
+        let changes = self.changes.clone();
         let root = root.to_owned();
         let observed_root = root.clone();
         if let Ok(mut watcher) =
@@ -80,6 +85,10 @@ impl Preview {
                             })
                         }) {
                             continue;
+                        }
+                        if visible_change(&path) {
+                            *changes.lock().unwrap() =
+                                Some(activity::display_path(&observed_root, &path));
                         }
                         if path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
                             matches!(
@@ -116,6 +125,8 @@ impl Preview {
             return;
         };
         let changed = self.dirty.clone();
+        let changes = self.changes.clone();
+        let observed_root = root.to_owned();
         let browser_cache = data.join("PreviewBrowser");
         let filter = match target {
             Target::Image(p) | Target::Text(p) => Some(p.clone()),
@@ -142,6 +153,20 @@ impl Preview {
                     })
                 {
                     changed.store(true, Ordering::Relaxed);
+                    if let Some(path) = event.paths.iter().find(|p| {
+                        p.starts_with(&observed_root)
+                            && visible_change(p)
+                            && !dunce::simplified(p).starts_with(dunce::simplified(&browser_cache))
+                            && filter.as_ref().is_none_or(|f| f == *p)
+                            && !p.components().any(|c| {
+                                c.as_os_str().to_str().is_some_and(|s| {
+                                    s.starts_with('.') || matches!(s, "node_modules" | "target")
+                                })
+                            })
+                    }) {
+                        *changes.lock().unwrap() =
+                            Some(activity::display_path(&observed_root, path));
+                    }
                 }
             })
         {
@@ -176,8 +201,10 @@ impl panes::ResultPane {
         let parent = match raw_window_handle::HasWindowHandle::window_handle(window) {
             Ok(handle) => handle.as_raw(),
             Err(error) => {
-                self.preview.content =
-                    Content::Error(format!("Não foi possível abrir a prévia: {error}"));
+                self.preview.content = Content::Error(tf!(
+                    "Couldn't open the preview: {error}",
+                    "Não foi possível abrir a prévia: {error}"
+                ));
                 return;
             }
         };
@@ -220,7 +247,7 @@ impl panes::ResultPane {
                     runtime.spawn_blocking(move || {
                         let result = root
                             .as_ref()
-                            .ok_or_else(|| anyhow::anyhow!("Sem projeto"))
+                            .ok_or_else(|| anyhow::anyhow!(tr!("No project", "Sem projeto")))
                             .and_then(|root| artifacts::resource(root, &request.uri().to_string()));
                         #[cfg(test)]
                         if let Err(e) = &result {
@@ -230,7 +257,7 @@ impl panes::ResultPane {
                             Ok((bytes, mime)) => (200, bytes, mime),
                             Err(_) => (
                                 404,
-                                "Arquivo indisponível nesta prévia.".as_bytes().to_vec(),
+                                tr!("File unavailable in this preview.", "Arquivo indisponível nesta prévia.").as_bytes().to_vec(),
                                 "text/plain; charset=utf-8".into(),
                             ),
                         };
@@ -256,7 +283,8 @@ impl panes::ResultPane {
                 Ok(browser) => this.preview.browser = Some(cx.new(|cx| WebView::new(browser, window, cx))),
                 Err(e) => {
                     this.preview.loading.store(false, Ordering::Relaxed);
-                    this.preview.content = Content::Error(format!(
+                    this.preview.content = Content::Error(tf!(
+                        "Couldn't open the web preview. Check that Microsoft Edge WebView2 is installed, or use Open outside Forge. {e}",
                         "Não foi possível abrir a prévia web. Confira a instalação do Microsoft Edge WebView2 ou use Abrir fora do Forge. {e}"
                     ));
                 }
@@ -327,7 +355,7 @@ impl panes::ResultPane {
         self.preview = Preview {
             reference: Some(reference.to_owned()),
             title: if reference.starts_with("data:") {
-                "Imagem da conversa".into()
+                tr!("Image from the conversation", "Imagem da conversa").into()
             } else {
                 Path::new(reference)
                     .file_name()
@@ -336,6 +364,8 @@ impl panes::ResultPane {
                     .into_owned()
             },
             content: Content::Loading,
+            changes: self.preview.changes.clone(),
+            last_change: self.preview.last_change.clone(),
             ..Preview::default()
         };
         self.reload_preview(cx);
@@ -365,12 +395,19 @@ impl panes::ResultPane {
                 Target::Image(path) => {
                     anyhow::ensure!(
                         path.metadata()?.len() <= 64 * 1024 * 1024,
-                        "Imagem grande demais para a prévia."
+                        tr!(
+                            "Image is too large to preview.",
+                            "Imagem grande demais para a prévia."
+                        )
                     );
                     let bytes = std::fs::read(path)?;
                     let mime = image::guess_format(&bytes)?.to_mime_type();
-                    let format = ImageFormat::from_mime_type(mime)
-                        .ok_or_else(|| anyhow::anyhow!("Formato de imagem não suportado"))?;
+                    let format = ImageFormat::from_mime_type(mime).ok_or_else(|| {
+                        anyhow::anyhow!(tr!(
+                            "Unsupported image format",
+                            "Formato de imagem não suportado"
+                        ))
+                    })?;
                     Content::Image(Arc::new(Image::from_bytes(format, bytes)))
                 }
                 Target::Text(path) => Content::Text(artifacts::read_text(path)?),
@@ -393,14 +430,15 @@ impl panes::ResultPane {
                             this.preview.watch = None;
                             this.preview.target = target;
                             this.preview.watch(&this.data);
-                        } else if let Some(browser) = &this.preview.browser {
-                            if let Err(e) = browser.read(cx).reload() {
-                                this.preview.content = Content::Error(format!(
-                                    "Não foi possível atualizar a prévia: {e}"
-                                ));
-                                cx.notify();
-                                return;
-                            }
+                        } else if let Some(browser) = &this.preview.browser
+                            && let Err(e) = browser.read(cx).reload()
+                        {
+                            this.preview.content = Content::Error(tf!(
+                                "Couldn't refresh the preview: {e}",
+                                "Não foi possível atualizar a prévia: {e}"
+                            ));
+                            cx.notify();
+                            return;
                         }
                         this.preview.content = content;
                     }
@@ -417,6 +455,11 @@ impl panes::ResultPane {
     }
 
     pub(super) fn follow_preview(&mut self, cx: &mut Context<Self>) {
+        let change = self.preview.changes.lock().unwrap().take();
+        if let Some(change) = change {
+            self.preview.last_change = Some(change);
+            cx.notify();
+        }
         if self.preview.reference.is_none() {
             if self.preview.watch.is_none()
                 && let Some(work) = &self.work
@@ -460,4 +503,29 @@ impl panes::ResultPane {
             self.reload_preview(cx);
         }
     }
+}
+
+fn visible_change(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "html"
+                | "htm"
+                | "css"
+                | "js"
+                | "jsx"
+                | "ts"
+                | "tsx"
+                | "json"
+                | "svg"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "gif"
+                | "bmp"
+                | "md"
+                | "txt"
+        )
+    })
 }

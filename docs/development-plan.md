@@ -1,9 +1,9 @@
 # Forge development plan
 
 Current direction reaffirmed by the maintainer on 2026-10-26. The minimal Rust
-core and GPUI interface are implemented. The next work improves the human journey
-and completes acceptance; it does not restart the former migration or governance
-architecture. See [architecture](architecture.md) and [ADRs](adr/README.md).
+core and GPUI interface are implemented. Current priority, clarified by the
+maintainer on 2026-10-31, is product polish and removal of obsolete or redundant
+elements. See [architecture](architecture.md) and [ADRs](adr/README.md).
 
 The four main presentation areas now have separate GPUI entities and selective
 updates (ADR 004). Focused rendering, simultaneous-update, geometry, keyboard and
@@ -20,12 +20,42 @@ help understanding decisions, relevant omissions and the next useful step. The
 person and agent share an outcome and definition of done. The agent chooses its
 method and explains uncertainty. Small requests remain small.
 
-## Remaining work
+## Current focus
+
+Use existing regression coverage for concrete changes; do not make repeated
+installation/login/creation journeys the default next step. Recorded acceptance
+limits remain limits, not automatic development blockers.
+
+- Connection/recovery presentation now distinguishes existing sessions from
+  first-use setup. Notices scroll separately from the composer, including at
+  the minimum panel height and with a long draft.
+- Observable work now appears beside the existing live preview: bounded recent
+  Codex/ACP actions and file-change observations, with waiting/interruption states.
+  Controlled UI/adapter/native-preview checks cover the simple implementation.
+  Development servers and automatic builds are outside this accepted scope.
+- Review redundant controls, copy, documentation and old development helpers.
+  Remove items with demonstrated replacement or no remaining use; retain useful
+  coverage and active assets. The manually assisted login fixture and duplicate
+  executable picker were replaced by an unattended connection check and a shared
+  connection editor. Do not restore a manual screenshot/click-file workflow.
+
+## Additional providers
+
+The maintainer requires support beyond GPT: Claude, OpenRouter, DeepSeek, Kimi
+and other providers, through both installed agents and API keys. Source now has
+Codex and ACP v1 adapters, a native connection editor, a Windows key vault and a
+bound work-record MCP bridge. Claude Agent ACP serves the installed-agent path;
+OpenCode serves Anthropic, OpenRouter, DeepSeek and Moonshot/Kimi APIs. Both must
+be installed separately. Controlled protocol, permission and recovery tests pass;
+live model execution across these providers remains unverified. ACP unknown sends
+require explicit resolution after replay; no automatic acceptance guess or resend.
+See [context](../CONTEXT.md#provider-direction).
+
+## Other acceptance limits
 
 | Slice | Finish condition |
 | --- | --- |
 | Broaden installed acceptance | Creation/revision, three themes, visible interactive HTML and chat/result images were inspected on D:. Complete remaining layout, decision and accessibility cases only as needed for concrete changes. |
-| Independent creation journey | The developer-operated book-fair creation/revision passed the observed path. A person outside development must complete an equivalent journey without technical intervention. |
 | First use | Clean-machine installation and successful login through the app reach a first conversation without shell commands or developer help. |
 | Recovery | Ten controlled native E2E failure paths now pass with receiver-side non-replay counts, preserved files/drafts/images and durable reconciliation. Source fixes are now installed; three installed controlled-host cases also passed, including forced Forge termination after lost acknowledgement. Validate actual provider auth/quota recovery, termination during real-provider execution and OS failure without duplicate execution. |
 | Usability and performance | Actual DPI, keyboard/assistive-technology and representative hardware checks establish usable controls and responsive input, including the default disk profile. |

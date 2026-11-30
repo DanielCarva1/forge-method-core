@@ -36,19 +36,30 @@ Use PowerShell 7 and the native runner for routine UI regression checks:
 ./scripts/test-desktop.ps1
 ./scripts/test-desktop.ps1 -Area Layout
 ./scripts/test-desktop.ps1 -Area Independent,Conversation
+./scripts/test-desktop.ps1 -Area Connection
+./scripts/test-desktop.ps1 -Area Providers
 ./scripts/test-desktop.ps1 -Area Preview
 ./scripts/test-desktop.ps1 -Area Journey
 ./scripts/test-desktop.ps1 -Area LiveJourney
 ./scripts/test-desktop.ps1 -Area Recovery
 ```
 
-The default is six named checks, not the whole Rust suite. Select areas relevant
+The default is ten named checks, not the whole Rust suite. Select areas relevant
 to a change: `Independent` measures rendering isolation and interleaved updates;
 `Layout` exercises pointer movement, all eight resize handles, reset and themes;
-`Conversation` exercises keyboard submission and pending interactions; `Preview`
+`Conversation` exercises keyboard submission and pending interactions;
+`Models` exercises the model dropdown, direct selection, dismissal and draft preservation;
+`Activity` checks observable agent actions, interruption, preview/draft preservation and small-pane layout;
+`Connection` checks first-use versus existing-session guidance, long notices in
+small panels, editing a preserved draft without replay and login cancellation.
+It replaces the manually assisted screenshot/click-coordinate login harness;
+it does not claim successful real browser authentication. `Providers` builds a
+controlled ACP subprocess and checks allow-once/deny-once, interruption and
+history replay with unknown sends still blocked. It runs without graphics,
+provider accounts or model calls. `Preview`
 uses real WebView2 in a hidden, unfocused native window, including file refresh,
 CSS/JavaScript, overlapping panes and clipping. Preview needs Windows graphics
-and the WebView2 runtime; `Independent`, `Layout` and `Conversation` use GPUI's
+and the WebView2 runtime; `Independent`, `Layout`, `Conversation`, `Models`, `Activity` and `Connection` use GPUI's
 simulated test platform.
 
 `Journey` exercises creation and revision together in a hidden native window:
@@ -105,7 +116,7 @@ report and `build.log` inside the configured target, recording exact tests,
 durations, failures, test-binary hash and cleanup status. It does not operate the
 installed app or use the user's project/host session. No new model turn is needed.
 
-CI runs the three simulated checks. Run `Preview`/`Journey` locally when changing native
+CI selects the six simulated UI areas and controlled ACP check. Run `Preview`/`Journey` locally when changing native
 preview integration; hosted CI is not assumed to provide a usable graphics session.
 These checks exercise source built as a test binary, not installation/update flows.
 

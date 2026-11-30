@@ -5,7 +5,7 @@ use anyhow::{anyhow, ensure};
 use core::prelude::v1::test;
 use serde_json::{Value, json};
 
-const REQUEST: &str = "Continue o trabalho sem apagar o que já existe.";
+const REQUEST: &str = "Continue the work without deleting what already exists.";
 
 struct KeepAlive;
 impl Render for KeepAlive {

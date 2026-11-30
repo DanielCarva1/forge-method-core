@@ -51,6 +51,9 @@ pub struct PendingContext {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Session {
     pub thread: Option<String>,
+    /// Integration identity; old profiles without it belong to the original host.
+    #[serde(default)]
+    pub host: Option<String>,
     pub draft: String,
     /// Files attached to the unsent message; preserved across restart/failure.
     #[serde(default)]
@@ -326,6 +329,7 @@ mod tests {
         a.update_session(&work.id, |s| {
             *s = Session {
                 thread: Some("thread-1".into()),
+                host: Some("codex".into()),
                 draft: "next idea".into(),
                 attachments: vec!["reference.png".into()],
                 pending: Some("sent idea".into()),

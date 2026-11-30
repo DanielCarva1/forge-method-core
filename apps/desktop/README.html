@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Getting started with Forge</title>
+<style>body{max-width:46rem;margin:4rem auto;padding:0 1.5rem;background:#f7f2e8;color:#212a2b;font:18px/1.65 system-ui}h1,h2{line-height:1.2}a{color:#126572}code{font-size:.85em}li{margin:.5em 0}</style>
+<p><a href="LEIA-ME.html">Português (Brasil)</a></p>
+<h1>How to use Forge</h1>
+<p>Forge lets you create things by talking with an AI agent. Open <strong>Forge Native</strong> from the Start menu and describe what you want to make. An unfinished idea is fine: the agent helps you decide how the result should look.</p>
+<h2>If Windows shows a warning during installation</h2>
+<p>The installer is not digitally signed yet, so Windows SmartScreen may say “Windows protected your PC”. Choose <strong>More info</strong>, then <strong>Run anyway</strong>.</p>
+<h2>Connect an agent</h2>
+<p>Forge does not include an AI subscription or credits. Click <strong>Connection settings</strong> in the chat header and choose <strong>Codex</strong>, <strong>Claude Code</strong> or <strong>API key</strong>. The agent you pick must be installed on your computer.</p>
+<ul><li><strong>Codex:</strong> uses the <a href="https://github.com/openai/codex">Codex CLI</a> with your ChatGPT account. The first time, <strong>Connect account</strong> opens the official sign-in page. Never type your password into the chat.</li><li><strong>Claude Code:</strong> uses the <a href="https://github.com/agentclientprotocol/claude-agent-acp">Claude Agent ACP</a> adapter and your Claude account. Installing it with npm requires Node.js.</li><li><strong>API key:</strong> uses <a href="https://opencode.ai">OpenCode</a>. Choose Claude (Anthropic), OpenRouter, DeepSeek or Kimi, then enter the model name and your API key. The key is stored in Windows Credential Manager; leave the field empty to keep the saved key.</li></ul>
+<p>If Forge cannot find the agent, use <strong>Choose installed agent</strong> to locate its program (or the adapter’s JavaScript file). <strong>Save and connect</strong> uses the connection in the current chat when possible; <strong>Use in a new conversation</strong> keeps the previous chat and starts another one in the same project folder. Chats with different agents are never mixed.</p>
+<p>AI usage follows the limits and billing of your account or provider.</p>
+<h2>Start your first creation</h2>
+<p>Type what you want in the chat. <strong>Enter</strong> sends the message and <strong>Shift+Enter</strong> adds a new line.</p>
+<ul><li>Drag in an image or press Ctrl+V to add it to the chat as a reference.</li><li>The result appears on the right. Pick a file to preview it; web pages, images and text open inside Forge.</li><li>Ask for changes in the chat. Local files open in the preview update as the work changes; the Refresh button reloads them too.</li><li>Use <strong>Open outside Forge</strong> or <strong>Project files</strong> to use your creation in other apps.</li><li>Drag or resize the panels, and collapse the chat list to make room. Themes and the interface language (English or Português) are under the appearance icon.</li></ul>
+<h2>If something interrupts the work</h2>
+<p>Drafts and chats are kept. Reconnect to recover the history before repeating a request whose sending was uncertain. A finished reply does not guarantee everything was checked: review the result and its limitations.</p>
+<p>If the web preview does not open, install the <a href="https://developer.microsoft.com/microsoft-edge/webview2/">Microsoft Edge WebView2 Runtime</a>. Meanwhile, use Open outside Forge. Fix connection or sign-in problems before sending the request again.</p>
+<h2>Where your data lives, updating and removing</h2>
+<p>Forge is installed under <code>%LOCALAPPDATA%\ForgeNative\bin</code> unless you chose another folder. Your projects, chats and references are kept in the folder set by <code>FORGE_DATA_DIR</code> or, by default, <code>%LOCALAPPDATA%\ForgeNative</code>. Projects opened from other folders stay where they are. To back up, close Forge and copy the data folder and any external project folders.</p>
+<p>To update, close Forge and run the installer of the new version. To remove the program, use Installed apps in Windows Settings. Removing it keeps your projects, chats and references.</p>
+</html>

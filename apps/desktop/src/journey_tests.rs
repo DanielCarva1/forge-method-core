@@ -4,8 +4,8 @@ use anyhow::{anyhow, ensure};
 use core::prelude::v1::test;
 use serde_json::{Value, json};
 
-const CREATE: &str = "Crie nesta pasta index.html, uma página fictícia de encontro do bairro. Use h1 Encontro do bairro e horário 18h30. CSS relativo em style.css; cor do h1 rgb(34, 68, 102). Um botão Confirmar presença deve escrever Presença confirmada em um elemento de id status, usando JavaScript local. Crie nota.txt com Exemplo fictício. Descreva em uma frase no chat a forma e as cores da imagem anexada. Registre a entrega no Forge com index.html e nota.txt. Não publique, não abra aplicativos, não use rede nem altere arquivos fora desta pasta.";
-const REVISE: &str = "Revise os mesmos arquivos: troque o h1 para Encontro de leitores, o horário para 20h00 e a cor do h1 para rgb(88, 44, 120). Preserve o botão funcionando e nota.txt byte a byte. Retire o título e horário anteriores. Atualize o combinado e registre a entrega no Forge com os mesmos caminhos. Não publique nem abra aplicativos.";
+const CREATE: &str = "In this folder, create index.html, a fictional neighborhood meeting page. Use an h1 saying Neighborhood meeting and the time 6:30 PM. Relative CSS in style.css; h1 color rgb(34, 68, 102). A Confirm attendance button must write Attendance confirmed into an element with id status, using local JavaScript. Create note.txt containing Fictional example. Describe in one sentence in the chat the shape and colors of the attached image. Record the delivery in Forge with index.html and note.txt. Do not publish, do not open apps, do not use the network, and do not change files outside this folder.";
+const REVISE: &str = "Revise the same files: change the h1 to Readers' meeting, the time to 8:00 PM and the h1 color to rgb(88, 44, 120). Keep the button working and keep note.txt byte for byte. Remove the previous title and time. Update the agreement and record the delivery in Forge with the same paths. Do not publish or open apps.";
 
 #[test]
 #[cfg(windows)]
@@ -94,12 +94,12 @@ impl Fixture {
         self.events.send(Event::Protocol(
             json!({"method":"item/completed","params":{"item":item}}),
         ))?;
-        self.events.send(Event::Protocol(json!({"method":"item/agentMessage/delta","params":{"itemId":format!("agent-{step}"),"delta":"Preparando a página."}})))?;
+        self.events.send(Event::Protocol(json!({"method":"item/agentMessage/delta","params":{"itemId":format!("agent-{step}"),"delta":"Preparing the page."}})))?;
         let root = Path::new(&work.root);
         let (title, time, color) = if step == 0 {
-            ("Encontro do bairro", "18h30", "34, 68, 102")
+            ("Neighborhood meeting", "6:30 PM", "34, 68, 102")
         } else {
-            ("Encontro de leitores", "20h00", "88, 44, 120")
+            ("Readers' meeting", "8:00 PM", "88, 44, 120")
         };
         std::fs::write(
             root.join("style.css"),
@@ -108,11 +108,11 @@ impl Fixture {
         std::fs::write(
             root.join("index.html"),
             format!(
-                "<!doctype html><html lang='pt-BR'><meta charset='utf-8'><link rel='stylesheet' href='style.css'><h1>{title}</h1><p>{time}</p><button onclick=\"document.getElementById('status').textContent='Presença confirmada'\">Confirmar presença</button><p id='status'></p></html>"
+                "<!doctype html><html lang='en'><meta charset='utf-8'><link rel='stylesheet' href='style.css'><h1>{title}</h1><p>{time}</p><button onclick=\"document.getElementById('status').textContent='Attendance confirmed'\">Confirm attendance</button><p id='status'></p></html>"
             ),
         )?;
         if step == 0 {
-            std::fs::write(root.join("nota.txt"), "Exemplo fictício")?;
+            std::fs::write(root.join("note.txt"), "Fictional example")?;
         }
         Ok(())
     }
@@ -120,10 +120,10 @@ impl Fixture {
     fn complete(&mut self, store: &Store, work: &Work, step: usize) -> Result<()> {
         let current = store.read(&work.id)?;
         store.tool(&work.id, json!({"operation":"deliver","revision":current.revision,
-            "objective":if step == 0 {"Encontro do bairro às 18h30"} else {"Encontro de leitores às 20h00"},
-            "done_when":["Página e confirmação funcionais"],
-            "delivery":{"summary":"Página pronta", "observations":["Controlled test fixture"], "artifacts":["index.html","nota.txt"]}}))?;
-        let item = json!({"type":"agentMessage","id":format!("agent-{step}"),"text":"Círculo azul sobre fundo vermelho. Página pronta."});
+            "objective":if step == 0 {"Neighborhood meeting at 6:30 PM"} else {"Readers' meeting at 8:00 PM"},
+            "done_when":["Working page and confirmation"],
+            "delivery":{"summary":"Page ready", "observations":["Controlled test fixture"], "artifacts":["index.html","note.txt"]}}))?;
+        let item = json!({"type":"agentMessage","id":format!("agent-{step}"),"text":"Blue circle on a red background. Page ready."});
         self.items.push(item.clone());
         self.events.send(Event::Protocol(
             json!({"method":"item/completed","params":{"item":item}}),
@@ -248,9 +248,9 @@ fn run(live: bool) -> Result<()> {
                         })?;
                         cx.background_executor().timer(Duration::from_millis(150)).await;
                         if let Ok(value) = rx.try_recv() { last_dom = serde_json::from_str(&value)?; }
-                        let (title, time, color) = if step == 0 { ("Encontro do bairro", "18h30", "rgb(34, 68, 102)") } else { ("Encontro de leitores", "20h00", "rgb(88, 44, 120)") };
+                        let (title, time, color) = if step == 0 { ("Neighborhood meeting", "6:30 PM", "rgb(34, 68, 102)") } else { ("Readers' meeting", "8:00 PM", "rgb(88, 44, 120)") };
                         let body = last_dom["text"].as_str().unwrap_or("");
-                        let matches = last_dom["title"] == title && body.contains(time) && last_dom["color"] == color && (step == 0 || (!body.contains("18h30") && !body.contains("Encontro do bairro")));
+                        let matches = last_dom["title"] == title && body.contains(time) && last_dom["color"] == color && (step == 0 || (!body.contains("6:30 PM") && !body.contains("Neighborhood meeting")));
                         if matches {
                             saw_preview_while_busy |= view.read_with(cx, |app, _| app.busy);
                             if let Some(fixture) = &mut fixture && !fixture_completed && (step != 0 || image_checked) {
@@ -266,29 +266,29 @@ fn run(live: bool) -> Result<()> {
                     ensure!(store.session(&work.id)?.thread == initial_thread, "Revision changed the conversation");
                     let session = store.session(&work.id)?;
                     ensure!(session.pending.is_none() && session.attachments.is_empty() && session.draft.is_empty(), "Acknowledged send left pending draft or image");
-                    let bytes = std::fs::read(Path::new(&work.root).join("nota.txt"))?;
+                    let bytes = std::fs::read(Path::new(&work.root).join("note.txt"))?;
                     if step == 0 { note = bytes; } else { ensure!(note == bytes, "Revision changed the preserved file"); }
                     if step == 1 {
                         let agreement = format!("{} {}", current.objective, current.done_when.join(" "));
-                        ensure!(agreement.contains("20h00") && !agreement.contains("18h30"), "Saved agreement still has the old time");
+                        ensure!(agreement.contains("8:00 PM") && !agreement.contains("6:30 PM"), "Saved agreement still has the old time");
                     }
                     let (tx, rx) = mpsc::channel();
-                    view.read_with(cx, |app, cx| app.preview(cx).browser.as_ref().unwrap().read(cx).evaluate_script_with_callback("(()=>{[...document.querySelectorAll('button')].find(b=>b.textContent.includes('Confirmar presença'))?.click();return document.getElementById('status')?.textContent})()", move |v| { let _ = tx.send(v); }))?;
+                    view.read_with(cx, |app, cx| app.preview(cx).browser.as_ref().unwrap().read(cx).evaluate_script_with_callback("(()=>{[...document.querySelectorAll('button')].find(b=>b.textContent.includes('Confirm attendance'))?.click();return document.getElementById('status')?.textContent})()", move |v| { let _ = tx.send(v); }))?;
                     let mut confirmed = false;
-                    wait_until(cx, "HTML interaction", 10, |_| { if let Ok(v) = rx.try_recv() { confirmed = serde_json::from_str::<Value>(&v)? == "Presença confirmada"; } Ok(confirmed) }).await?;
+                    wait_until(cx, "HTML interaction", 10, |_| { if let Ok(v) = rx.try_recv() { confirmed = serde_json::from_str::<Value>(&v)? == "Attendance confirmed"; } Ok(confirmed) }).await?;
                     if !live { ensure!(saw_preview_while_busy, "Preview did not refresh during the active turn"); }
                     eprintln!("journey: stage={step}; DOM/CSS/JS passed; live refresh while busy={saw_preview_while_busy}; work revision={}", current.revision);
                     previous_revision = current.revision;
                 }
                 if live {
                     let text = view.read_with(cx, |app, _| app.messages.iter().filter(|m| m.role == "agent").map(|m| m.text.to_lowercase()).collect::<Vec<_>>().join(" "));
-                    ensure!(text.contains("azul") && text.contains("vermelh") && (text.contains("círculo") || text.contains("circulo")), "Real model did not describe the image fixture");
+                    ensure!(text.contains("blue") && text.contains("red") && text.contains("circle"), "Real model did not describe the image fixture");
                 }
                 ensure!(image_checked, "Image was never visibly rendered and opened");
                 let persisted = Store::open(&data.join("state.db"))?;
                 ensure!(persisted.read(&work.id)? == store.read(&work.id)?, "Saved work differs on a second database connection");
                 let closing = handle.update(cx, |_, window, cx| view.update(cx, |app, cx| {
-                    app.input.update(cx, |input, cx| input.set_value("Ideia para a próxima revisão", window, cx));
+                    app.input.update(cx, |input, cx| input.set_value("Idea for the next revision", window, cx));
                     ensure!(app.save_draft(cx), "Could not persist draft before reconnect");
                     let task = app.task.take(); app.disconnect(); app.messages.clear(); app.scroll.reset(0);
                     Ok::<_, anyhow::Error>(task)
@@ -306,7 +306,7 @@ fn run(live: bool) -> Result<()> {
                     healthy(app)?;
                     Ok(app.ready && app.messages.iter().filter(|m| m.role == "user").count() == 2 && app.messages.iter().any(|m| m.role == "user" && !m.images.is_empty()))
                 })).await?;
-                ensure!(store.session(&work.id)?.thread == initial_thread && store.session(&work.id)?.draft == "Ideia para a próxima revisão", "Reconnect changed the thread or draft");
+                ensure!(store.session(&work.id)?.thread == initial_thread && store.session(&work.id)?.draft == "Idea for the next revision", "Reconnect changed the thread or draft");
                 ensure!(store.read(&work.id)?.revision == previous_revision, "Reconnect changed delivery or resubmitted work");
                 eprintln!("journey: reconnect preserved two user messages, image history, draft and delivery without a new turn");
                 eprintln!("journey: creation + revision passed; same work/thread/path, preserved file, image chat and Result, automatic revised preview; host={}", if live { "real" } else { "controlled events" });

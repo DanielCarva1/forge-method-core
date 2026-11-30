@@ -1,7 +1,11 @@
 use super::panes::*;
 use super::*;
 use forge_desktop::attachments::is_image;
-use gpui_kit::component::{IconName, Sizable};
+use gpui_kit::component::{
+    Icon, IconName, Sizable,
+    menu::{PopupMenu, PopupMenuItem},
+    popover::Popover,
+};
 use gpui_kit::prelude::FluentBuilder;
 use workspace::icon;
 impl Render for Conversation {
@@ -13,11 +17,25 @@ impl Render for Conversation {
         let scale = (f32::from(window.viewport_size().width) / 1700.).clamp(1., 1.35);
         let style = appearance::Style::read(&self.appearance);
         let muted = cx.theme().muted_foreground;
+        let show_setup = !self.ready
+            && !self.busy
+            && !self.has_session
+            && self.login.is_none()
+            && (!self.connected || self.error.is_some());
+        let has_notices = self.error.is_some()
+            || self.connection_editor.is_some()
+            || show_setup
+            || !self.permission.is_empty()
+            || self.login.is_some()
+            || (self.pending.is_some() && !self.busy)
+            || !self.question.is_empty()
+            || !self.attachments.is_empty();
         let top = div()
             .flex()
             .items_center()
             .justify_between()
             .gap_3()
+            .flex_shrink_0()
             .text_sm()
             .text_color(muted)
             .child(div().flex_1().child(self.status.clone()))
@@ -25,10 +43,10 @@ impl Render for Conversation {
                 icon(
                     "connect",
                     IconName::RefreshCw,
-                    if self.connected {
-                        "Reconectar"
+                    if self.has_session || self.connected {
+                        tr!("Reconnect", "Reconectar")
                     } else {
-                        "Conectar agente"
+                        tr!("Connect agent", "Conectar agente")
                     },
                 )
                 .disabled(self.busy)
@@ -44,10 +62,22 @@ impl Render for Conversation {
                 icon(
                     "login",
                     IconName::CircleUser,
-                    self.account.clone().unwrap_or_else(|| "Entrar".into()),
+                    self.account.clone().unwrap_or_else(|| {
+                        if self.connection.agent == forge_desktop::connection::Agent::Codex {
+                            tr!("Sign in", "Entrar").into()
+                        } else {
+                            self.connection.label().into()
+                        }
+                    }),
                 )
                 .disabled(self.ready || self.busy)
                 .on_click(self.owner.listener(|this, _, window, cx| {
+                    if forge_desktop::connection::Connection::read(&this.appearance).agent
+                        != forge_desktop::connection::Agent::Codex
+                    {
+                        this.open_connection(window, cx);
+                        return;
+                    }
                     if this.work.is_none() {
                         this.create(None, window, cx);
                     }
@@ -56,6 +86,18 @@ impl Render for Conversation {
                     }
                     this.command(Command::Login);
                 })),
+            )
+            .child(
+                icon(
+                    "connection-settings",
+                    IconName::Settings,
+                    tr!("Connection settings", "Configurar conexão"),
+                )
+                .disabled(self.busy)
+                .on_click(
+                    self.owner
+                        .listener(|this, _, window, cx| this.open_connection(window, cx)),
+                ),
             );
         let mut conversation = div()
             .id("conversation")
@@ -66,7 +108,8 @@ impl Render for Conversation {
             .flex_col()
             .gap_5()
             .px_2()
-            .py_5();
+            .py_2()
+            .when(has_notices, |area| area.py_0());
         if self.messages.is_empty() {
             conversation = conversation.justify_center().child(
                 div()
@@ -79,13 +122,13 @@ impl Render for Conversation {
                             .font_family(style.title_font())
                             .text_size(px(38. * scale))
                             .line_height(rems(2.6))
-                            .child("O que você quer criar?"),
+                            .child(tr!("What do you want to create?", "O que você quer criar?")),
                     )
                     .child(
                         div()
                             .max_w(px(360. * scale))
                             .text_color(muted)
-                            .child("Descreva sua ideia na conversa. O agente ajuda a definir o resultado e o próximo passo."),
+                            .child(tr!("Describe your idea in the conversation. The agent helps you shape the result and the next step.", "Descreva sua ideia na conversa. O agente ajuda a definir o resultado e o próximo passo.")),
                     ),
             );
         }
@@ -124,13 +167,18 @@ impl Render for Conversation {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .p_5()
-            .gap_3()
+            .p_3()
+            .gap_2()
             .child(top)
             .child(conversation);
+        let mut notices = div().flex().flex_col().gap_2().flex_shrink_0();
+        if let Some(editor) = &self.connection_editor {
+            notices = notices.child(self.connection_panel(editor));
+        }
         if let Some(error) = &self.error {
-            body = body.child(
+            notices = notices.child(
                 div()
+                    .debug_selector(|| "connection-error".into())
                     .p_3()
                     .bg(rgb(0x4a2c2f))
                     .text_color(rgb(0xffffff))
@@ -138,12 +186,40 @@ impl Render for Conversation {
                     .child(error.clone()),
             );
         }
-        if !self.ready && !self.busy && self.login.is_none() {
-            body = body.child(div().flex().flex_col().gap_2().p_3()
-                .child("Conecte sua conta para começar")
-                .child(div().text_sm().child("O Forge usa o agente Codex da sua conta. Se ainda não o instalou, use o instalador oficial; depois conecte aqui. Seu rascunho fica salvo."))
+        if show_setup
+            && self.connection_editor.is_none()
+            && self.connection.agent != forge_desktop::connection::Agent::Codex
+        {
+            notices =
+                notices.child(
+                    div()
+                        .debug_selector(|| "connection-setup".into())
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(tf!(
+                            "Connect {} to get started. Your draft is saved.",
+                            "Conecte {} para começar. Seu rascunho fica salvo.",
+                            self.connection.label()
+                        ))
+                        .child(
+                            Button::new("setup-connection")
+                                .label(tr!("Connection settings", "Configurar conexão"))
+                                .on_click(self.owner.listener(|this, _, window, cx| {
+                                    this.open_connection(window, cx)
+                                })),
+                        ),
+                );
+        }
+        if show_setup
+            && self.connection_editor.is_none()
+            && self.connection.agent == forge_desktop::connection::Agent::Codex
+        {
+            notices = notices.child(div().debug_selector(|| "connection-setup".into()).flex().flex_col().gap_2().p_3()
+                .child(tr!("Connect your account to get started", "Conecte sua conta para começar"))
+                .child(div().text_sm().child(tr!("Forge uses the Codex agent from your account. If you have not installed it yet, use the official installer, then connect here. Your draft is saved.", "O Forge usa o agente Codex da sua conta. Se ainda não o instalou, use o instalador oficial; depois conecte aqui. Seu rascunho fica salvo.")))
                 .child(div().flex().flex_wrap().gap_2()
-                    .child(Button::new("setup-login").primary().label("Conectar conta")
+                    .child(Button::new("setup-login").primary().label(tr!("Connect account", "Conectar conta"))
                         .on_click(self.owner.listener(|this, _, window, cx| {
                             if this.work.is_none() { this.create(None, window, cx); }
                             if this.task.as_ref().is_none_or(|task| task.is_finished()) {
@@ -151,108 +227,96 @@ impl Render for Conversation {
                             }
                             this.command(Command::Login);
                         })))
-                    .child(Button::new("setup-install").ghost().label("Instalar Codex")
+                    .child(Button::new("setup-install").ghost().label(tr!("Install Codex", "Instalar Codex"))
                         .on_click(self.owner.listener(|this, _, _, cx| {
                             if let Err(e) = open::that_detached("https://learn.chatgpt.com/docs/windows/windows-app") {
                                 this.error = Some(e.to_string()); cx.notify();
                             }
                         })))
-                    .child(Button::new("setup-executable").ghost().label("Escolher executável")
-                        .on_click(self.owner.listener(|_, _, window, cx| {
-                            let picker = cx.prompt_for_paths(PathPromptOptions { files:true, directories:false, multiple:false, prompt:Some("Escolha codex.exe".into()) });
-                            cx.spawn_in(window, async move |view,cx| {
-                                if let Ok(Ok(Some(paths))) = picker.await && let Some(path) = paths.first() {
-                                    let path = path.clone();
-                                    let _ = view.update_in(cx, |this,window,cx| {
-                                        if this.busy { return; }
-                                        match host::discover(Some(&path), None, None, None) {
-                                            Ok(path) => {
-                                                this.appearance["host_executable"] = serde_json::json!(path);
-                                                this.save_appearance();
-                                                if this.work.is_none() { this.create(None,window,cx); }
-                                                this.disconnect(); this.connect(cx);
-                                            }
-                                            Err(e) => this.error = Some(e.to_string()),
-                                        }
-                                        cx.notify();
-                                    });
-                                }
-                            }).detach();
-                        })))));
+                    ));
         }
         if let Some((id, detail)) = self.permission.front() {
             let yes = id.clone();
             let no = id.clone();
-            body =
-                body.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_shrink_0()
-                        .gap_2()
-                        .p_3()
-                        .child("O agente precisa da sua autorização para esta ação:")
-                        .child(
-                            div()
-                                .id("permission-detail-scroll")
-                                .debug_selector(|| "permission-detail-scroll".into())
-                                .max_h(px(160.))
-                                .overflow_y_scroll()
-                                .child(TextView::markdown("permission-detail", detail.clone())),
-                        )
-                        .child(
-                            div().debug_selector(|| "permission-allow".into()).child(
-                                Button::new("allow-once")
-                                    .label("Permitir esta ação")
-                                    .on_click(self.owner.listener(move |this, _, _, _| {
-                                        this.command(Command::Permission {
-                                            id: yes.clone(),
-                                            allow: true,
-                                        });
-                                    })),
-                            ),
-                        )
-                        .child(div().debug_selector(|| "permission-deny".into()).child(
-                            Button::new("deny").label("Não permitir").on_click(
-                                self.owner.listener(move |this, _, _, _| {
+            notices = notices.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .gap_2()
+                    .p_3()
+                    .child(tr!(
+                        "The agent needs your permission for this action:",
+                        "O agente precisa da sua autorização para esta ação:"
+                    ))
+                    .child(
+                        div()
+                            .id("permission-detail-scroll")
+                            .debug_selector(|| "permission-detail-scroll".into())
+                            .max_h(px(160.))
+                            .overflow_y_scroll()
+                            .child(TextView::markdown("permission-detail", detail.clone())),
+                    )
+                    .child(
+                        div().debug_selector(|| "permission-allow".into()).child(
+                            Button::new("allow-once")
+                                .label(tr!("Allow this action", "Permitir esta ação"))
+                                .on_click(self.owner.listener(move |this, _, _, _| {
+                                    this.command(Command::Permission {
+                                        id: yes.clone(),
+                                        allow: true,
+                                    });
+                                })),
+                        ),
+                    )
+                    .child(
+                        div().debug_selector(|| "permission-deny".into()).child(
+                            Button::new("deny")
+                                .label(tr!("Don't allow", "Não permitir"))
+                                .on_click(self.owner.listener(move |this, _, _, _| {
                                     this.command(Command::Permission {
                                         id: no.clone(),
                                         allow: false,
                                     });
-                                }),
-                            ),
-                        )),
-                );
+                                })),
+                        ),
+                    ),
+            );
         }
         if let Some((url, code)) = &self.login {
             let url = url.clone();
-            body = body.child(
+            notices = notices.child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
-                    .child(format!("Código: {code}"))
+                    .child(tf!("Code: {code}", "Código: {code}"))
                     .child(
                         Button::new("login-browser")
-                            .label("Abrir entrada")
+                            .label(tr!("Open sign-in", "Abrir entrada"))
                             .on_click(move |_, _, _| {
                                 let _ = open::that_detached(&url);
                             }),
                     )
-                    .child(Button::new("cancel-login").label("Cancelar").on_click(
-                        self.owner.listener(|this, _, _, _| {
-                            this.command(Command::CancelLogin);
-                            this.login = None;
-                            this.queued = None;
-                            this.busy = false;
-                        }),
-                    )),
+                    .child(
+                        div().debug_selector(|| "login-cancel".into()).child(
+                            Button::new("cancel-login")
+                                .label(tr!("Cancel", "Cancelar"))
+                                .on_click(self.owner.listener(|this, _, _, _| {
+                                    this.command(Command::CancelLogin);
+                                    this.login = None;
+                                    this.queued = None;
+                                    this.busy = false;
+                                })),
+                        ),
+                    ),
             );
         }
-        if let Some(text) = self.pending.clone().filter(|_| !self.busy) {
-            body=body.child(div().p_3().bg(rgb(0x493c23)).text_color(rgb(0xffffff)).child(format!("Não foi possível confirmar este envio: {text}. Reconecte e confira se ele aparece no histórico. Nada será reenviado automaticamente."))
+        if self.pending.is_some() && !self.busy {
+            notices=notices.child(div().debug_selector(|| "pending-send".into()).p_3().bg(rgb(0x493c23)).text_color(rgb(0xffffff)).child(tr!("A message may not have arrived. Reconnect to check the history. Nothing will be resent automatically.", "Há uma mensagem sem confirmação de recebimento. Reconecte para conferir o histórico. Nada será reenviado automaticamente."))
                 .child(div().flex().flex_wrap().gap_2()
-                    .child(Button::new("reconcile-received").label("Já aparece no histórico").disabled(!self.ready).on_click(self.owner.listener(|this,_,_,cx|this.resolve_pending(true,cx))))
-                    .child(Button::new("reconcile-unsent").label("Não aparece; manter rascunho").disabled(!self.ready).on_click(self.owner.listener(|this,_,_,cx|this.resolve_pending(false,cx))))));
+                    .child(Button::new("reconcile-received").label(tr!("It shows in the history", "Já aparece no histórico")).disabled(!self.ready).on_click(self.owner.listener(|this,_,_,cx|this.resolve_pending(true,cx))))
+                    .child(Button::new("reconcile-unsent").label(tr!("It doesn't show; keep the draft", "Não aparece; manter rascunho")).disabled(!self.ready).on_click(self.owner.listener(|this,_,_,cx|this.resolve_pending(false,cx))))));
         }
         let question_id = self.question.front().map(|(id, _)| id.clone());
         if self.question_id != question_id {
@@ -278,7 +342,7 @@ impl Render for Conversation {
             for (index, q) in request.questions.iter().enumerate() {
                 panel = panel.child(q.question.clone());
                 if let Some(options) = &q.options {
-                    let mut row = div().flex().gap_2();
+                    let mut row = div().flex().flex_wrap().gap_2();
                     for (n, option) in options.iter().enumerate() {
                         let answer = self.answers[index].clone();
                         let label = option.label.clone();
@@ -303,72 +367,78 @@ impl Render for Conversation {
                 .map(|q| q.id.clone())
                 .collect::<Vec<_>>();
             let answer_inputs = self.answers.clone();
-            panel = panel.child(Button::new("answer").primary().label("Responder").on_click(
-                self.owner.listener(move |this, _, _, cx| {
-                    let answers = ids
-                        .iter()
-                        .zip(&answer_inputs)
-                        .map(|(id, input)| (id.clone(), input.read(cx).value().to_string()))
-                        .collect();
-                    this.command(Command::Answer {
-                        id: id.clone(),
-                        answers,
-                    });
-                }),
-            ));
-            body = body.child(panel);
+            panel = panel.child(
+                Button::new("answer")
+                    .primary()
+                    .label(tr!("Answer", "Responder"))
+                    .on_click(self.owner.listener(move |this, _, _, cx| {
+                        let answers = ids
+                            .iter()
+                            .zip(&answer_inputs)
+                            .map(|(id, input)| (id.clone(), input.read(cx).value().to_string()))
+                            .collect();
+                        this.command(Command::Answer {
+                            id: id.clone(),
+                            answers,
+                        });
+                    })),
+            );
+            notices = notices.child(panel);
         }
         let mut footer = div().flex().items_center().gap_2().child(
-            icon("attach", IconName::Plus, "Adicionar referência")
-                .disabled(self.busy || self.importing.is_some())
-                .on_click(self.owner.listener(|this, _, window, cx| {
-                    let Some(id) = this.work.as_ref().map(|w| w.id.clone()) else {
-                        return;
-                    };
-                    let picker = cx.prompt_for_paths(PathPromptOptions {
-                        files: true,
-                        directories: false,
-                        multiple: true,
-                        prompt: Some("Referências para esta criação".into()),
-                    });
-                    cx.spawn_in(window, async move |view, cx| {
-                        if let Ok(Ok(Some(paths))) = picker.await {
-                            let _ = view.update_in(cx, |this, window, cx| {
-                                this.attach_paths(&id, &paths, window, cx);
-                            });
-                        }
-                    })
-                    .detach();
-                })),
+            icon(
+                "attach",
+                IconName::Plus,
+                tr!("Add a reference", "Adicionar referência"),
+            )
+            .disabled(self.busy || self.importing.is_some())
+            .on_click(self.owner.listener(|this, _, window, cx| {
+                let Some(id) = this.work.as_ref().map(|w| w.id.clone()) else {
+                    return;
+                };
+                let picker = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: true,
+                    prompt: Some(
+                        tr!(
+                            "References for this creation",
+                            "Referências para esta criação"
+                        )
+                        .into(),
+                    ),
+                });
+                cx.spawn_in(window, async move |view, cx| {
+                    if let Ok(Ok(Some(paths))) = picker.await {
+                        let _ = view.update_in(cx, |this, window, cx| {
+                            this.attach_paths(&id, &paths, window, cx);
+                        });
+                    }
+                })
+                .detach();
+            })),
         );
         if self.importing.is_some() {
             footer = footer.child(div().text_sm().child(if self.close_after_import {
-                "Concluindo referências para fechar…"
+                tr!(
+                    "Finishing references before closing…",
+                    "Concluindo referências para fechar…"
+                )
             } else {
-                "Preparando referências…"
+                tr!("Preparing references…", "Preparando referências…")
             }));
         }
         if let Some(work) = &self.work
             && !work.attachments.is_empty()
         {
-            footer = footer.child(format!("{} referência(s)", work.attachments.len()));
+            footer = footer.child(tf!(
+                "{} reference(s)",
+                "{} referência(s)",
+                work.attachments.len()
+            ));
         }
         if !self.models.is_empty() {
-            footer = footer.child(
-                Button::new("model")
-                    .label(self.model.clone().unwrap_or_else(|| "Modelo padrão".into()))
-                    .disabled(self.busy)
-                    .on_click(self.owner.listener(|this, _, _, cx| {
-                        let next = this
-                            .model
-                            .as_ref()
-                            .and_then(|m| this.models.iter().position(|s| s == m))
-                            .map(|n| n + 1)
-                            .unwrap_or(0);
-                        this.model = this.models.get(next).cloned();
-                        cx.notify();
-                    })),
-            );
+            footer = footer.child(self.model_picker(window, cx));
         }
         footer = footer
             .child(div().flex_1())
@@ -376,8 +446,12 @@ impl Render for Conversation {
                 icon(
                     "send",
                     IconName::ArrowUp,
-                    "Enviar (Enter); Shift+Enter para nova linha",
+                    tr!(
+                        "Send (Enter); Shift+Enter for a new line",
+                        "Enviar (Enter); Shift+Enter para nova linha"
+                    ),
                 )
+                .debug_selector(|| "composer-send".into())
                 .primary()
                 .with_size(px(44. * scale))
                 .rounded(px(24. * scale))
@@ -393,14 +467,26 @@ impl Render for Conversation {
             )
             .when(self.busy, |footer| {
                 footer.child(
-                    icon("interrupt", IconName::Square, "Interromper")
+                    icon("interrupt", IconName::Square, tr!("Stop", "Interromper"))
                         .on_click(self.owner.listener(|this, _, _, _| this.interrupt())),
                 )
             });
         let paste_owner = self.owner.0.clone();
-        body = body.child(self.attachment_strip(cx)).child(
+        if has_notices {
+            body = body.child(
+                div()
+                    .id("conversation-notices")
+                    .debug_selector(|| "conversation-notices".into())
+                    .min_h(px(24.))
+                    .max_h(relative(0.6))
+                    .overflow_y_scroll()
+                    .child(notices.child(self.attachment_strip(cx))),
+            );
+        }
+        body = body.child(
             div()
                 .debug_selector(|| "composer".into())
+                .flex_shrink_0()
                 .rounded(px(22.))
                 .p_3()
                 .bg(cx.theme().background.opacity(0.28))
@@ -408,7 +494,7 @@ impl Render for Conversation {
                 .border_color(cx.theme().border.opacity(0.65))
                 .child(
                     Textarea::new(&self.input)
-                        .aria_label("Mensagem para o agente. Enter envia; Shift+Enter insere uma nova linha.")
+                        .aria_label(tr!("Message to the agent. Enter sends; Shift+Enter adds a new line.", "Mensagem para o agente. Enter envia; Shift+Enter insere uma nova linha."))
                         .appearance(false)
                         .bordered(false)
                         .on_paste(move |clipboard, window, cx| {
@@ -441,18 +527,20 @@ impl Render for Creations {
             .flex_shrink_0()
             .p_4()
             .gap_3()
-            .child(div().text_lg().child("Suas criações"))
             .child(
                 div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child("Retome uma conversa ou comece outra."),
+                    .text_lg()
+                    .child(tr!("Your creations", "Suas criações")),
             )
+            .child(div().text_sm().text_color(muted).child(tr!(
+                "Pick up a conversation or start a new one.",
+                "Retome uma conversa ou comece outra."
+            )))
             .child(
                 div().debug_selector(|| "create-work".into()).child(
                     Button::new("new")
                         .primary()
-                        .label("Criar algo novo")
+                        .label(tr!("Create something new", "Criar algo novo"))
                         .disabled(self.busy)
                         .on_click(
                             self.owner
@@ -462,12 +550,12 @@ impl Render for Creations {
             )
             .child(
                 Button::new("folder")
-                    .accessibility_label("Abrir pasta")
+                    .accessibility_label(tr!("Open folder", "Abrir pasta"))
                     .child(
                         div()
                             .debug_selector(|| "open-folder-label".into())
                             .flex_shrink_0()
-                            .child("Abrir pasta"),
+                            .child(tr!("Open folder", "Abrir pasta")),
                     )
                     .disabled(self.busy)
                     .on_click(self.owner.listener(|this, _, window, cx| {
@@ -475,7 +563,7 @@ impl Render for Creations {
                             files: false,
                             directories: true,
                             multiple: false,
-                            prompt: Some("Pasta do projeto".into()),
+                            prompt: Some(tr!("Project folder", "Pasta do projeto").into()),
                         });
                         cx.spawn_in(window, async move |view, cx| {
                             if let Ok(Ok(Some(paths))) = picker.await
@@ -512,7 +600,7 @@ impl Render for Creations {
             let selected = self.selected.as_ref() == Some(&work.id);
             let work = work.clone();
             let title = if work.objective.is_empty() {
-                "Nova criação".to_string()
+                tr!("New creation", "Nova criação").to_string()
             } else {
                 work.objective.chars().take(55).collect()
             };
@@ -554,9 +642,13 @@ impl Render for Agreement {
                 .flex()
                 .flex_col()
                 .gap_3()
-                .child(div().text_lg().child("O combinado"))
+                .child(div().text_lg().child(tr!("The agreement", "O combinado")))
                 .child(if work.objective.is_empty() {
-                    "O objetivo será registrado conforme vocês conversam.".into()
+                    tr!(
+                        "The goal will be recorded as you talk.",
+                        "O objetivo será registrado conforme vocês conversam."
+                    )
+                    .into()
                 } else {
                     work.objective.clone()
                 });
@@ -564,23 +656,23 @@ impl Render for Agreement {
                 record = record.child(format!("• {criterion}"));
             }
             record = record.child(match work.status {
-                forge_core::Status::Active => "Em andamento",
-                forge_core::Status::Paused => "Pausado",
-                forge_core::Status::Waiting => "Aguardando resposta",
-                forge_core::Status::Completed => "Entrega registrada",
-                forge_core::Status::Cancelled => "Cancelado",
+                forge_core::Status::Active => tr!("In progress", "Em andamento"),
+                forge_core::Status::Paused => tr!("Paused", "Pausado"),
+                forge_core::Status::Waiting => tr!("Waiting for a reply", "Aguardando resposta"),
+                forge_core::Status::Completed => tr!("Delivery recorded", "Entrega registrada"),
+                forge_core::Status::Cancelled => tr!("Cancelled", "Cancelado"),
             });
             let path = work.root.clone();
             record = record.child(
                 Button::new("project-files")
-                    .label("Arquivos do projeto")
+                    .label(tr!("Project files", "Arquivos do projeto"))
                     .on_click(move |_, _, _| {
                         let _ = open::that_detached(dunce::simplified(Path::new(&path)));
                     }),
             );
             record = record.child(
                 Button::new("work-history")
-                    .label("Histórico do combinado")
+                    .label(tr!("Agreement history", "Histórico do combinado"))
                     .on_click(self.owner.listener(|this, _, _, cx| this.show_history(cx))),
             );
             for (i, attachment) in work.attachments.iter().enumerate() {
@@ -602,13 +694,14 @@ impl Render for Agreement {
             }
             if let Some(delivery) = &work.delivery {
                 record = record
-                    .child(div().text_lg().child("Entrega"))
+                    .child(div().text_lg().child(tr!("Delivery", "Entrega")))
                     .child(delivery.summary.clone());
                 for observation in &delivery.observations {
                     record = record.child(observation.clone());
                 }
                 for limitation in &delivery.limitations {
-                    record = record.child(format!("Limitação: {limitation}"));
+                    record =
+                        record.child(tf!("Limitation: {limitation}", "Limitação: {limitation}"));
                 }
                 for (i, artifact) in delivery.artifacts.iter().enumerate() {
                     let target = artifact.clone();
@@ -670,10 +763,10 @@ impl Render for ResultPane {
                 div().size_full().child(browser.clone())
             } else if !matches!(self.preview.content, preview::Content::Empty) {
                 div().p_5().child(match &self.preview.content {
-                    preview::Content::Loading => "Carregando prévia…".to_owned(),
+                    preview::Content::Loading => tr!("Loading preview…", "Carregando prévia…").to_owned(),
                     preview::Content::Error(message) => message.clone(),
-                    preview::Content::External => "Use Abrir fora do Forge para ver este formato no aplicativo apropriado.".to_owned(),
-                    _ => "Preparando prévia…".to_owned(),
+                    preview::Content::External => tr!("Use Open outside Forge to view this format in the right app.", "Use Abrir fora do Forge para ver este formato no aplicativo apropriado.").to_owned(),
+                    _ => tr!("Preparing preview…", "Preparando prévia…").to_owned(),
                 })
             } else {
                 div()
@@ -737,7 +830,7 @@ impl Render for ResultPane {
                         div()
                             .font_family(style.title_font())
                             .text_size(px(30. * scale))
-                            .child("Prévia da sua criação"),
+                            .child(tr!("Preview of your creation", "Prévia da sua criação")),
                     )
                     .child(
                         div()
@@ -749,10 +842,108 @@ impl Render for ResultPane {
                             } else {
                                 muted
                             })
-                            .child("A prévia do que estamos criando aparecerá aqui. Peça alterações na conversa."),
+                            .child(tr!("A preview of what we are creating will appear here. Ask for changes in the conversation.", "A prévia do que estamos criando aparecerá aqui. Peça alterações na conversa.")),
                     )
             });
         let mut preview = div().flex().flex_col().size_full().min_h_0();
+        if self.activity.phase != activity::Phase::Idle || self.preview.last_change.is_some() {
+            let headline = if self.activity_waiting {
+                tr!(
+                    "Waiting for your reply in the conversation",
+                    "Aguardando sua resposta na conversa"
+                )
+            } else if self.activity.phase == activity::Phase::Idle {
+                tr!(
+                    "Change detected in the project",
+                    "Alteração detectada no projeto"
+                )
+            } else {
+                self.activity.headline()
+            };
+            let mut activity = div()
+                .debug_selector(|| "result-activity".into())
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .min_w_0()
+                .px_3()
+                .py_2()
+                .gap_1()
+                .bg(cx.theme().muted.opacity(0.35))
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .text_ellipsis()
+                                .child(headline.to_owned()),
+                        )
+                        .when(!self.activity.entries.is_empty(), |row| {
+                            row.child(
+                                Button::new("activity-toggle")
+                                    .debug_selector(|| "activity-toggle".into())
+                                    .ghost()
+                                    .small()
+                                    .label(if self.activity_expanded {
+                                        tr!("Hide", "Ocultar")
+                                    } else {
+                                        tr!("Activity", "Atividade")
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.activity_expanded = !this.activity_expanded;
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                );
+            if let Some(file) = &self.preview.last_change {
+                activity = activity.child(
+                    div()
+                        .debug_selector(|| "result-file-change".into())
+                        .text_xs()
+                        .text_color(muted)
+                        .text_ellipsis()
+                        .child(tf!(
+                            "Change detected: {file}",
+                            "Alteração detectada: {file}"
+                        )),
+                );
+            }
+            if self.activity_expanded {
+                let mut details = div()
+                    .id("activity-details")
+                    .debug_selector(|| "activity-details".into())
+                    .max_h(px(120.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_1();
+                for entry in self.activity.entries.iter().rev() {
+                    let status = match entry.status {
+                        activity::Status::Running => tr!("In progress", "Em andamento"),
+                        activity::Status::Completed => tr!("Done", "Concluído"),
+                        activity::Status::Failed => tr!("Failed", "Falhou"),
+                        activity::Status::Unconfirmed => {
+                            tr!("Not confirmed as done", "Sem confirmação de conclusão")
+                        }
+                    };
+                    details = details.child(div().text_xs().child(
+                        format!("{}{} · {status}", entry.label,
+                        entry.file.as_ref().map(|file| format!(" · {file}")).unwrap_or_default()),
+                    ));
+                }
+                activity = activity.child(details);
+            }
+            preview = preview.child(activity);
+        }
         if let Some(delivery) = self.work.as_ref().and_then(|w| w.delivery.as_ref())
             && (delivery.artifacts.len() > 1
                 || self
@@ -782,12 +973,119 @@ impl Render for ResultPane {
             }
             preview = preview.child(files);
         }
-        let preview = preview.child(preview_content);
-
-        preview
+        preview.child(preview_content)
     }
 }
 impl Conversation {
+    fn model_picker(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let owner = self.owner.0.clone();
+        let models = self.models.clone();
+        let selected = self.model.clone();
+        let menu_state = window.use_keyed_state("model-menu", cx, |_, _| None::<Entity<PopupMenu>>);
+        let reset_menu = menu_state.clone();
+        let refresh_owner = owner.clone();
+        Popover::new("model-popover")
+            .appearance(false)
+            .anchor(Anchor::BottomLeft)
+            .trigger_style(
+                StyleRefinement::default()
+                    .min_w_0()
+                    .max_w(px(180.))
+                    .flex_1(),
+            )
+            .on_open_change(move |open, _, cx| {
+                if !open {
+                    reset_menu.update(cx, |menu, _| *menu = None);
+                    let _ = refresh_owner.update(cx, |_, cx| cx.notify());
+                }
+            })
+            .trigger(
+                Button::new("model")
+                    .debug_selector(|| "model-picker".into())
+                    .accessibility_label(tr!("Choose a model", "Escolher modelo"))
+                    .tooltip(
+                        self.model
+                            .clone()
+                            .unwrap_or_else(|| tr!("Default model", "Modelo padrão").into()),
+                    )
+                    .w_full()
+                    .min_w_0()
+                    .max_w(px(180.))
+                    .disabled(self.busy)
+                    .child(
+                        div()
+                            .flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(div().min_w_0().text_ellipsis().child(
+                                self.model.clone().unwrap_or_else(|| {
+                                    tr!("Default model", "Modelo padrão").into()
+                                }),
+                            ))
+                            .child(
+                                Icon::new(IconName::ChevronDown)
+                                    .with_size(px(14.))
+                                    .flex_shrink_0(),
+                            ),
+                    ),
+            )
+            .content(move |_, window, cx| {
+                let menu = menu_state.read(cx).clone().unwrap_or_else(|| {
+                    let owner = owner.clone();
+                    let models = models.clone();
+                    let selected = selected.clone();
+                    let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+                        let mut menu = menu
+                            .min_w(px(220.))
+                            .max_w(px(280.))
+                            .max_h(px(320.))
+                            .scrollable(true);
+                        for model in std::iter::once(None).chain(models.into_iter().map(Some)) {
+                            let owner = owner.clone();
+                            let label = model
+                                .clone()
+                                .unwrap_or_else(|| tr!("Default model", "Modelo padrão").into());
+                            menu = menu.item(
+                                PopupMenuItem::new(label)
+                                    .checked(model == selected)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = owner.update(cx, |this, cx| {
+                                            if this.busy
+                                                || model.as_ref().is_some_and(|model| {
+                                                    !this.models.contains(model)
+                                                })
+                                            {
+                                                return;
+                                            }
+                                            this.model = model.clone();
+                                            this.publish(cx);
+                                            cx.notify();
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    });
+                    menu.focus_handle(cx).focus(window, cx);
+                    let popover = cx.entity().downgrade();
+                    window
+                        .subscribe(&menu, cx, move |_, _: &DismissEvent, window, cx| {
+                            let _ = popover.update(cx, |state, cx| state.dismiss(window, cx));
+                        })
+                        .detach();
+                    menu_state.update(cx, |state, _| *state = Some(menu.clone()));
+                    menu
+                });
+                div()
+                    .relative()
+                    .debug_selector(|| "model-menu".into())
+                    .child(menu)
+                    .child(workspace::browser_overlay(owner.clone()))
+            })
+    }
+
     fn render_message(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(message) = self.messages.get(index) else {
             return div().into_any_element();
@@ -835,14 +1133,18 @@ impl Conversation {
                             .justify_center()
                             .bg(cx.theme().primary.opacity(0.18))
                             .text_color(cx.theme().foreground)
-                            .child(if message.role == "user" { "V" } else { "F" }),
+                            .child(if message.role == "user" {
+                                tr!("Y", "V")
+                            } else {
+                                "F"
+                            }),
                     )
                     .child(
                         div()
                             .text_sm()
                             .text_color(muted)
                             .child(if message.role == "user" {
-                                "Você"
+                                tr!("You", "Você")
                             } else {
                                 "FORGE"
                             }),
@@ -915,7 +1217,7 @@ impl Conversation {
                             workspace::icon(
                                 ("remove-attachment", i),
                                 gpui_kit::component::IconName::Close,
-                                "Remover anexo",
+                                tr!("Remove attachment", "Remover anexo"),
                             )
                             .disabled(self.busy)
                             .on_click(self.owner.listener(

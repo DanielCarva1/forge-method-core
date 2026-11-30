@@ -37,6 +37,9 @@ pub(super) struct ConversationModel {
     pub ready: bool,
     pub busy: bool,
     pub connected: bool,
+    pub has_session: bool,
+    pub connection_editor: Option<connections::Editor>,
+    pub connection: forge_desktop::connection::Connection,
     pub reply_requested: bool,
     pub importing: Option<String>,
     pub close_after_import: bool,
@@ -116,6 +119,9 @@ pub(super) struct ResultPane {
     pub preview: preview::Preview,
     pub preview_delivery: Option<(String, u64)>,
     pub appearance: serde_json::Value,
+    pub activity: activity::Activity,
+    pub activity_waiting: bool,
+    pub activity_expanded: bool,
     #[cfg(test)]
     pub renders: usize,
 }
@@ -141,6 +147,9 @@ impl ResultPane {
             preview: preview::Preview::default(),
             preview_delivery: None,
             appearance: app.appearance.clone(),
+            activity: app.activity.clone(),
+            activity_waiting: false,
+            activity_expanded: false,
             #[cfg(test)]
             renders: 0,
         }
@@ -236,6 +245,9 @@ impl Forge {
             ready: self.ready,
             busy: self.busy,
             connected: self.task.is_some(),
+            has_session: session.thread.is_some(),
+            connection_editor: self.connection_editor.clone(),
+            connection: forge_desktop::connection::Connection::read(&self.appearance),
             reply_requested: self.reply_requested,
             importing: self.importing.clone(),
             close_after_import: self.close_after_import,
@@ -313,13 +325,22 @@ impl Forge {
                 })
             };
             let changed = selection(&view.work) != selection(&self.work)
-                || view.appearance != self.appearance;
+                || view.appearance != self.appearance
+                || view.activity != self.activity
+                || view.activity_waiting
+                    != (!self.permission.is_empty()
+                        || !self.question.is_empty()
+                        || self.reply_requested);
             if view.work.as_ref().map(|w| &w.id) != self.work.as_ref().map(|w| &w.id) {
                 view.preview = preview::Preview::default();
                 view.preview_delivery = None;
+                view.activity_expanded = false;
             }
             view.work = self.work.clone();
             view.appearance = self.appearance.clone();
+            view.activity = self.activity.clone();
+            view.activity_waiting =
+                !self.permission.is_empty() || !self.question.is_empty() || self.reply_requested;
             if changed {
                 view.follow_preview(cx);
                 cx.notify();

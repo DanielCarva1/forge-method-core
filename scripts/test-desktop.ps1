@@ -1,8 +1,8 @@
 #requires -Version 7.0
 [CmdletBinding()]
 param(
-    [ValidateSet('Independent', 'Layout', 'Conversation', 'Preview', 'Journey', 'LiveJourney', 'Recovery')]
-    [string[]]$Area = @('Independent', 'Layout', 'Conversation', 'Preview', 'Journey', 'Recovery'),
+    [ValidateSet('Independent', 'Layout', 'Conversation', 'Models', 'Activity', 'Connection', 'Providers', 'Preview', 'Journey', 'LiveJourney', 'Recovery')]
+    [string[]]$Area = @('Independent', 'Layout', 'Conversation', 'Models', 'Activity', 'Connection', 'Providers', 'Preview', 'Journey', 'Recovery'),
     [ValidateRange(10, 600)][int]$TimeoutSeconds = 120,
     [switch]$Online
 )
@@ -13,6 +13,10 @@ $checks = [ordered]@{
     Independent = 'ui_tests::independent_panes_update_together_without_invalidating_siblings'
     Layout = 'ui_tests::floating_windows_move_resize_reset_and_preserve_drafts'
     Conversation = 'ui_tests::composer_keyboard_sends_once_and_respects_pending_interactions'
+    Models = 'ui_tests::model_dropdown_selects_directly_without_sending_or_losing_drafts'
+    Activity = 'ui_tests::activity_updates_preserve_preview_draft_and_handle_interruption'
+    Connection = 'ui_tests::connection_notices_preserve_composer_and_distinguish_existing_sessions'
+    Providers = 'provider_tests::acp_permissions_interruption_and_unknown_sends_preserve_work'
     Preview = 'ui_tests::native_preview_renders_assets_refreshes_and_hides'
     Journey = 'journey_tests::creation_revision_image_and_preview'
     LiveJourney = 'journey_tests::creation_revision_image_and_preview_live'
@@ -82,6 +86,9 @@ try {
         [Environment]::SetEnvironmentVariable($name, (Join-Path $scratch $name), 'Process')
         New-Item -ItemType Directory -Path (Join-Path $scratch $name) | Out-Null
     }
+    # Tests assert English copy; pin the interface language regardless of the OS language.
+    $savedEnvironment['FORGE_LANG'] = [Environment]::GetEnvironmentVariable('FORGE_LANG', 'Process')
+    $env:FORGE_LANG = 'en'
     $report | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $output 'latest.json') -Encoding utf8
     Write-Host 'Building the desktop test binary (existing Cargo cache)...'
     $build = Invoke-CheckedProcess $cargo (@('test', '-p', 'forge-desktop', '--bin', 'forge-desktop', '--no-run', '--message-format=json') + $cargoFlags) 1200
@@ -101,10 +108,17 @@ try {
         $env:FORGE_RECOVERY_HOST = Join-Path $target 'debug/examples/recovery-host.exe'
         $report.recoveryHostSha256 = (Get-FileHash -LiteralPath $env:FORGE_RECOVERY_HOST -Algorithm SHA256).Hash
     }
+    if ($selected -contains 'Providers') {
+        $acpBuild = Invoke-CheckedProcess $cargo (@('build', '-p', 'forge-desktop', '--example', 'acp-host') + $cargoFlags) 1200
+        if ($acpBuild.exitCode -ne 0 -or $acpBuild.timedOut) { throw "ACP host build failed: $($acpBuild.stderr)" }
+        $savedEnvironment['FORGE_ACP_TEST_HOST'] = [Environment]::GetEnvironmentVariable('FORGE_ACP_TEST_HOST', 'Process')
+        $env:FORGE_ACP_TEST_HOST = Join-Path $target 'debug/examples/acp-host.exe'
+        $report.acpHostSha256 = (Get-FileHash -LiteralPath $env:FORGE_ACP_TEST_HOST -Algorithm SHA256).Hash
+    }
     foreach ($name in $selected) {
         Write-Host "Testing $name..."
         $arguments = @($checks[$name], '--exact', '--nocapture', '--test-threads=1', '--color=never')
-        if ($name -in @('Preview', 'Journey', 'LiveJourney', 'Recovery')) { $arguments += '--ignored' }
+        if ($name -in @('Preview', 'Journey', 'LiveJourney', 'Recovery', 'Providers')) { $arguments += '--ignored' }
         $savedLive = [Environment]::GetEnvironmentVariable('FORGE_LIVE_JOURNEY', 'Process')
         try {
             [Environment]::SetEnvironmentVariable('FORGE_LIVE_JOURNEY', $(if ($name -eq 'LiveJourney') { '1' } else { $null }), 'Process')

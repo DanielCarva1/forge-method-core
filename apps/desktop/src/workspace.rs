@@ -9,13 +9,56 @@ use gpui_kit::prelude::FluentBuilder;
 use serde::{Deserialize, Serialize};
 use std::{cell::Cell, rc::Rc};
 
-pub const NAMES: [&str; 4] = ["Conversa", "Resultado", "Conversas", "O combinado"];
+pub fn pane_name(pane: usize) -> &'static str {
+    match pane {
+        0 => tr!("Conversation", "Conversa"),
+        1 => tr!("Result", "Resultado"),
+        2 => tr!("Creations", "Conversas"),
+        _ => tr!("Agreement", "O combinado"),
+    }
+}
 const ICONS: [IconName; 4] = [
     IconName::FileText,
     IconName::Eye,
     IconName::LayoutDashboard,
     IconName::Check,
 ];
+pub(super) fn browser_overlay(owner: WeakEntity<Forge>) -> AnyElement {
+    gpui_kit::canvas(
+        |bounds, _, _| bounds,
+        move |_, bounds, window, cx| {
+            #[cfg(windows)]
+            let _ = owner.update(cx, |this, cx| {
+                let result = this.result();
+                let preview = &result.read(cx).preview;
+                if let Some(browser) = &preview.browser {
+                    let mut covers = preview.covers.clone();
+                    covers.push((
+                        [
+                            bounds.origin.x.into(),
+                            bounds.origin.y.into(),
+                            bounds.size.width.into(),
+                            bounds.size.height.into(),
+                        ],
+                        8.,
+                    ));
+                    preview::clip_browser(
+                        browser.read(cx),
+                        preview.frame,
+                        &covers,
+                        window.scale_factor(),
+                    );
+                }
+            });
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+    .into_any_element()
+}
+
 pub fn icon(id: impl Into<ElementId>, name: IconName, label: impl Into<SharedString>) -> Button {
     let label = label.into();
     let glyph = match &name {
@@ -220,12 +263,22 @@ impl Forge {
             self.data.join("preferences.json"),
             self.appearance.to_string(),
         ) {
-            self.error = Some(format!("Aparência não salva: {e}"));
+            self.error = Some(tf!("Appearance not saved: {e}", "Aparência não salva: {e}"));
         }
     }
     pub(super) fn choose_style(&mut self, style: appearance::Style, cx: &mut Context<Self>) {
         self.appearance["style"] = serde_json::json!(style.id());
         appearance::apply(&self.appearance, cx);
+        self.save_appearance();
+        cx.notify();
+    }
+    pub(super) fn choose_language(
+        &mut self,
+        lang: forge_desktop::i18n::Lang,
+        cx: &mut Context<Self>,
+    ) {
+        forge_desktop::i18n::set(lang);
+        self.appearance["language"] = serde_json::json!(lang.id());
         self.save_appearance();
         cx.notify();
     }
@@ -238,7 +291,7 @@ impl Forge {
             Ok(())
         })();
         if let Err(e) = result {
-            self.error = Some(format!("Posição não salva: {e}"));
+            self.error = Some(tf!("Position not saved: {e}", "Posição não salva: {e}"));
         }
     }
     pub(super) fn show_pane(&mut self, pane: usize, cx: &mut Context<Self>) {
@@ -382,7 +435,7 @@ impl Forge {
                             .as_ref()
                             .map(|w| {
                                 if w.objective.is_empty() {
-                                    "Nova criação".into()
+                                    tr!("New creation", "Nova criação").into()
                                 } else {
                                     w.objective.chars().take(60).collect::<String>()
                                 }
@@ -399,7 +452,7 @@ impl Forge {
                     .child(
                         Button::new("reset-layout")
                             .ghost()
-                            .label("Restaurar layout")
+                            .label(tr!("Reset layout", "Restaurar layout"))
                             .on_click(cx.listener(|this, _, _, cx| this.reset_layout(cx))),
                     ),
             )
@@ -472,8 +525,8 @@ impl Forge {
                         .text_color(ink)
                         .overflow_hidden()
                         .child(if pane == 1 && reference.is_some() {
-                            format!("Resultado · {}", preview_title)
-                        } else { NAMES[pane].to_owned() }),
+                            tf!("Result · {}", "Resultado · {}", preview_title)
+                        } else { pane_name(pane).to_owned() }),
                 );
             if pane == 1
                 && let Some(reference) = reference.clone()
@@ -489,14 +542,17 @@ impl Forge {
                             div()
                                 .text_xs()
                                 .text_color(ink.opacity(0.7))
-                                .child("Atualizando…"),
+                                .child(tr!("Updating…", "Atualizando…")),
                         )
                     })
                     .child(
                         icon(
                             "refresh-preview",
                             IconName::Redo,
-                            "Atualização automática ativa · Atualizar agora",
+                            tr!(
+                                "Auto-refresh is on · Refresh now",
+                                "Atualização automática ativa · Atualizar agora"
+                            ),
                         )
                         .text_color(ink)
                         .on_click(cx.listener(|this, _, _, cx| this.reload_preview(cx))),
@@ -506,7 +562,7 @@ impl Forge {
                             icon(
                                 "open-preview",
                                 IconName::ExternalLink,
-                                "Abrir fora do Forge",
+                                tr!("Open outside Forge", "Abrir fora do Forge"),
                             )
                             .text_color(ink)
                             .on_click(cx.listener(
@@ -546,7 +602,7 @@ impl Forge {
                                 } else {
                                     IconName::Maximize
                                 },
-                                "Ampliar ou restaurar painel",
+                                tr!("Expand or restore panel", "Ampliar ou restaurar painel"),
                             )
                             .text_color(ink)
                             .on_click(cx.listener(
@@ -564,16 +620,20 @@ impl Forge {
                 );
             }
             header = header.child(
-                icon(("minimize", pane), IconName::Minus, "Recolher painel")
-                    .text_color(ink)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.layout.panes[pane].hidden = true;
-                        if this.layout.maximized == Some(pane) {
-                            this.layout.maximized = None;
-                        }
-                        this.save_layout();
-                        cx.notify();
-                    })),
+                icon(
+                    ("minimize", pane),
+                    IconName::Minus,
+                    tr!("Collapse panel", "Recolher painel"),
+                )
+                .text_color(ink)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.layout.panes[pane].hidden = true;
+                    if this.layout.maximized == Some(pane) {
+                        this.layout.maximized = None;
+                    }
+                    this.save_layout();
+                    cx.notify();
+                })),
             );
             let mut panel = div()
                 .id(("pane", pane))
@@ -744,9 +804,12 @@ impl Forge {
             .occlude();
         for pane in [2, 0, 1, 3] {
             let label = if pane == 0 && needs_attention {
-                "Conversa — precisa da sua atenção"
+                tr!(
+                    "Conversation — needs your attention",
+                    "Conversa — precisa da sua atenção"
+                )
             } else {
-                NAMES[pane]
+                pane_name(pane)
             };
             let button = icon(("reopen", pane), ICONS[pane].clone(), label)
                 .with_size(px(42. * scale))
@@ -775,26 +838,34 @@ impl Forge {
             rail = rail.child(wrapper);
             if pane == 2 {
                 rail = rail.child(
-                    icon("new-from-rail", IconName::Plus, "Nova conversa")
-                        .with_size(px(42. * scale))
-                        .text_color(edge)
-                        .disabled(self.busy)
-                        .on_click(cx.listener(|this, _, window, cx| this.create(None, window, cx))),
+                    icon(
+                        "new-from-rail",
+                        IconName::Plus,
+                        tr!("New conversation", "Nova conversa"),
+                    )
+                    .with_size(px(42. * scale))
+                    .text_color(edge)
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.create(None, window, cx))),
                 );
             }
         }
         let project = self.work.as_ref().map(|w| w.root.clone());
         rail = rail
             .child(
-                icon("files-from-rail", IconName::Folder, "Arquivos do projeto")
-                    .with_size(px(42. * scale))
-                    .text_color(edge)
-                    .disabled(project.is_none())
-                    .on_click(move |_, _, _| {
-                        if let Some(path) = &project {
-                            let _ = open::that_detached(dunce::simplified(Path::new(path)));
-                        }
-                    }),
+                icon(
+                    "files-from-rail",
+                    IconName::Folder,
+                    tr!("Project files", "Arquivos do projeto"),
+                )
+                .with_size(px(42. * scale))
+                .text_color(edge)
+                .disabled(project.is_none())
+                .on_click(move |_, _, _| {
+                    if let Some(path) = &project {
+                        let _ = open::that_detached(dunce::simplified(Path::new(path)));
+                    }
+                }),
             )
             .child(div().flex_1());
         let owner = cx.entity().downgrade();
@@ -815,7 +886,7 @@ impl Forge {
                     icon(
                         "visual-style",
                         IconName::Settings,
-                        format!("Aparência — {}", style.name()),
+                        tf!("Appearance — {}", "Aparência — {}", style.name()),
                     )
                     .with_size(px(42. * scale))
                     .text_color(edge),
@@ -825,7 +896,7 @@ impl Forge {
                         let owner = owner.clone();
                         let preferences = preferences.clone();
                         let menu = PopupMenu::build(window, cx, move |mut menu, _, _| {
-                            menu = menu.label("Tema");
+                            menu = menu.label(tr!("Theme", "Tema"));
                             for choice in appearance::Style::ALL {
                                 let owner = owner.clone();
                                 menu = menu.item(
@@ -838,11 +909,11 @@ impl Forge {
                                         }),
                                 );
                             }
-                            menu = menu.separator().label("Luminosidade");
+                            menu = menu.separator().label(tr!("Brightness", "Luminosidade"));
                             for (id, label) in [
-                                ("light", "Claro"),
-                                ("dark", "Escuro"),
-                                ("system", "Sistema"),
+                                ("light", tr!("Light", "Claro")),
+                                ("dark", tr!("Dark", "Escuro")),
+                                ("system", tr!("System", "Sistema")),
                             ] {
                                 let owner = owner.clone();
                                 menu = menu.item(
@@ -862,8 +933,8 @@ impl Forge {
                             }
                             menu = menu.separator();
                             for (id, label) in [
-                                ("solid", "Superfícies opacas"),
-                                ("contrast", "Alto contraste"),
+                                ("solid", tr!("Solid surfaces", "Superfícies opacas")),
+                                ("contrast", tr!("High contrast", "Alto contraste")),
                             ] {
                                 let owner = owner.clone();
                                 menu = menu.item(
@@ -880,15 +951,31 @@ impl Forge {
                                         }),
                                 );
                             }
+                            menu = menu
+                                .separator()
+                                .label(forge_desktop::tr!("Language", "Idioma"));
+                            let current = forge_desktop::i18n::lang();
+                            for choice in forge_desktop::i18n::Lang::ALL {
+                                let owner = owner.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(choice.name())
+                                        .checked(choice == current)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = owner.update(cx, |this, cx| {
+                                                this.choose_language(choice, cx)
+                                            });
+                                        }),
+                                );
+                            }
                             let owner = owner.clone();
-                            menu.separator()
-                                .item(PopupMenuItem::new("Restaurar layout").on_click(
-                                    move |_, _, cx| {
+                            menu.separator().item(
+                                PopupMenuItem::new(tr!("Reset layout", "Restaurar layout"))
+                                    .on_click(move |_, _, cx| {
                                         let _ = owner.update(cx, |this, cx| {
                                             this.reset_layout(cx);
                                         });
-                                    },
-                                ))
+                                    }),
+                            )
                         });
                         menu.focus_handle(cx).focus(window, cx);
                         let popover = cx.entity().downgrade();
@@ -900,41 +987,10 @@ impl Forge {
                         menu_state.update(cx, |state, _| *state = Some(menu.clone()));
                         menu
                     });
-                    let owner = owner.clone();
-                    div().relative().child(menu).child(
-                        gpui_kit::canvas(
-                            |bounds, _, _| bounds,
-                            move |_, bounds, window, cx| {
-                                #[cfg(windows)]
-                                let _ = owner.update(cx, |this, cx| {
-                                    let result = this.result();
-                                    let preview = &result.read(cx).preview;
-                                    if let Some(browser) = &preview.browser {
-                                        let mut covers = preview.covers.clone();
-                                        covers.push((
-                                            [
-                                                bounds.origin.x.into(),
-                                                bounds.origin.y.into(),
-                                                bounds.size.width.into(),
-                                                bounds.size.height.into(),
-                                            ],
-                                            8.,
-                                        ));
-                                        preview::clip_browser(
-                                            browser.read(cx),
-                                            preview.frame,
-                                            &covers,
-                                            window.scale_factor(),
-                                        );
-                                    }
-                                });
-                            },
-                        )
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full(),
-                    )
+                    div()
+                        .relative()
+                        .child(menu)
+                        .child(browser_overlay(owner.clone()))
                 }),
         );
         stage.child(rail).into_any_element()

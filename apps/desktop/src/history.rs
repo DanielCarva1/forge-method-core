@@ -1,4 +1,5 @@
 //! Read projection only: Codex remains the owner of persisted conversations.
+use crate::tr;
 use serde::Serialize;
 use serde_json::Value;
 use std::path::Path;
@@ -20,16 +21,25 @@ pub fn validate(
     let id = thread["id"]
         .as_str()
         .filter(|id| !id.is_empty())
-        .ok_or("O Codex não informou a conversa.")?;
+        .ok_or(tr!(
+            "Codex didn't report the conversation.",
+            "O Codex não informou a conversa."
+        ))?;
     if expected.is_some_and(|expected| expected != id) {
-        return Err("O Codex retornou outra conversa. Nada foi retomado.");
+        return Err(tr!(
+            "Codex returned a different conversation. Nothing was resumed.",
+            "O Codex retornou outra conversa. Nada foi retomado."
+        ));
     }
     let returned = thread["cwd"]
         .as_str()
         .and_then(|p| Path::new(p).canonicalize().ok());
     let requested = Path::new(root).canonicalize().ok();
     if requested.is_none() || returned != requested {
-        return Err("Esta conversa pertence a outra pasta ou a pasta não está disponível.");
+        return Err(tr!(
+            "This conversation belongs to another folder, or the folder isn't available.",
+            "Esta conversa pertence a outra pasta ou a pasta não está disponível."
+        ));
     }
     Ok(id.to_owned())
 }
@@ -40,18 +50,23 @@ pub fn messages_from_turns(turns: &[Value]) -> Result<Vec<Message>, &'static str
         match turn.get("itemsView") {
             None => {}
             Some(Value::String(view)) if view == "full" => {}
-            _ => return Err("O histórico recebido está incompleto."),
+            _ => {
+                return Err(tr!(
+                    "The history received is incomplete.",
+                    "O histórico recebido está incompleto."
+                ));
+            }
         }
-        for item in turn["items"]
-            .as_array()
-            .ok_or("O histórico recebido está incompleto.")?
-        {
+        for item in turn["items"].as_array().ok_or(tr!(
+            "The history received is incomplete.",
+            "O histórico recebido está incompleto."
+        ))? {
             let text = match item["type"].as_str() {
                 Some("agentMessage") => item["text"].as_str().map(str::to_owned),
                 Some("imageGeneration")
                     if item["status"] == "completed" && item["savedPath"].is_string() =>
                 {
-                    Some("Imagem criada".into())
+                    Some(tr!("Image created", "Imagem criada").into())
                 }
                 Some("userMessage") => item["content"].as_array().map(|content| {
                     content
@@ -62,12 +77,18 @@ pub fn messages_from_turns(turns: &[Value]) -> Result<Vec<Message>, &'static str
                 }),
                 _ => continue, // Tool traces are not conversation bubbles.
             }
-            .ok_or("O histórico recebido está incompleto.")?;
+            .ok_or(tr!(
+                "The history received is incomplete.",
+                "O histórico recebido está incompleto."
+            ))?;
             messages.push(Message {
                 incomplete: item["type"] == "agentMessage" && turn["status"] != "completed",
                 id: item["id"]
                     .as_str()
-                    .ok_or("O histórico recebido está incompleto.")?
+                    .ok_or(tr!(
+                        "The history received is incomplete.",
+                        "O histórico recebido está incompleto."
+                    ))?
                     .into(),
                 role: if item["type"] == "userMessage" {
                     "user"

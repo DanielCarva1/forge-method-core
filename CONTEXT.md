@@ -35,3 +35,18 @@ still require ordinary compatibility maintenance.
 The human decides outcomes and material tradeoffs. Actual host permission
 requests remain explicit. A completed turn does not by itself prove delivery.
 See [architecture](docs/architecture.md) and [ADRs](docs/adr/README.md).
+
+## Provider direction
+
+Clarified by the maintainer on 2026-10-31: Forge must support models beyond GPT,
+including Claude, OpenRouter, DeepSeek and Kimi. Codex is the currently implemented
+execution host, not a product requirement that all models come from OpenAI.
+Providers supply models; an execution host also supplies tools, permissions and
+conversation continuity. Both installed agents and APIs with keys are required.
+Codex retains its concrete adapter. ACP v1 connects Claude Agent ACP and OpenCode;
+OpenCode executes API-backed work with Anthropic, OpenRouter, DeepSeek or Moonshot
+(Kimi). These agents must be installed separately. Forge configures the selected
+connection and stores API keys in the Windows credential vault. Provider details
+remain outside the durable core; sessions retain only their host identity.
+Controlled protocol checks and initialization do not establish live model quality
+or complete compatibility with every provider/model version.

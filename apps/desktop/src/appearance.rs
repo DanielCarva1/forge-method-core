@@ -25,9 +25,9 @@ impl Style {
     }
     pub fn name(self) -> &'static str {
         match self {
-            Self::Obsidian => "Obsidiana",
-            Self::Painting => "Pintura",
-            Self::Tide => "Maré",
+            Self::Obsidian => tr!("Obsidian", "Obsidiana"),
+            Self::Painting => tr!("Painting", "Pintura"),
+            Self::Tide => tr!("Tide", "Maré"),
         }
     }
     pub fn title_font(self) -> &'static str {

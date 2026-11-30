@@ -1,4 +1,5 @@
 //! One stdio connection. Requests are correlated; notifications stay off the UI API.
+use crate::tr;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::Path, process::Stdio, time::Duration};
@@ -18,10 +19,29 @@ fn timeout_for(method: &str) -> Duration {
         REQUEST_TIMEOUT
     }
 }
-pub(crate) const REQUEST_REJECTED: &str =
-    "O Codex não aceitou a solicitação. Confira a conexão e tente novamente.";
-pub(crate) const THREAD_IN_USE: &str = "Esta conversa está aberta em outro lugar. Feche-a lá ou escolha outra conversa; nada foi alterado.";
-const OVERSIZED_REPLY: &str = "O histórico ou a resposta ultrapassou o limite de leitura deste app. Nada foi apagado. Continue essa conversa pelo Codex CLI; não é necessário repetir o trabalho.";
+const REJECTED: [&str; 2] = [
+    "Codex didn't accept the request. Check the connection and try again.",
+    "O Codex não aceitou a solicitação. Confira a conexão e tente novamente.",
+];
+pub(crate) fn request_rejected() -> &'static str {
+    tr!(REJECTED[0], REJECTED[1])
+}
+/// Language-independent check, so switching language mid-send cannot change logic.
+pub(crate) fn is_request_rejected(error: &str) -> bool {
+    REJECTED.contains(&error)
+}
+pub(crate) fn thread_in_use() -> &'static str {
+    tr!(
+        "This conversation is open somewhere else. Close it there or choose another conversation; nothing was changed.",
+        "Esta conversa está aberta em outro lugar. Feche-a lá ou escolha outra conversa; nada foi alterado."
+    )
+}
+fn oversized_reply() -> &'static str {
+    tr!(
+        "The history or the reply went over this app's reading limit. Nothing was deleted. Continue this conversation in the Codex CLI; there is no need to redo the work.",
+        "O histórico ou a resposta ultrapassou o limite de leitura deste app. Nada foi apagado. Continue essa conversa pelo Codex CLI; não é necessário repetir o trabalho."
+    )
+}
 
 type Reply = Result<Value, &'static str>;
 struct Request {
@@ -92,16 +112,28 @@ impl Transport {
             .kill_on_drop(true);
         #[cfg(windows)]
         command.creation_flags(0x08000000);
-        let mut child = command
-            .spawn()
-            .map_err(|_| "Não foi possível abrir o Codex instalado.")?;
-        let mut stdin = child.stdin.take().ok_or("O Codex não abriu a conexão.")?;
-        let stdout = child.stdout.take().ok_or("O Codex não abriu a conexão.")?;
+        let mut child = command.spawn().map_err(|_| {
+            tr!(
+                "Couldn't open the installed Codex.",
+                "Não foi possível abrir o Codex instalado."
+            )
+        })?;
+        let mut stdin = child.stdin.take().ok_or(tr!(
+            "Codex didn't open the connection.",
+            "O Codex não abriu a conexão."
+        ))?;
+        let stdout = child.stdout.take().ok_or(tr!(
+            "Codex didn't open the connection.",
+            "O Codex não abriu a conexão."
+        ))?;
         let (requests, mut incoming) = mpsc::channel::<Outgoing>(8);
         let task = tokio::spawn(async move {
             let mut lines =
                 FramedRead::new(stdout, LinesCodec::new_with_max_length(MAX_FRAME_BYTES));
-            let mut failure = "A conexão com o Codex foi encerrada.";
+            let mut failure = tr!(
+                "The connection to Codex was closed.",
+                "A conexão com o Codex foi encerrada."
+            );
             let mut pending = HashMap::<u64, (&'static str, oneshot::Sender<Reply>)>::new();
             let mut id = 0u64;
             let mut questions = HashMap::<String, (Value, crate::questions::Questions)>::new();
@@ -116,23 +148,23 @@ impl Transport {
                             Outgoing::Permission { id, allow, reply } => {
                                 if let Some(request_id)=permissions.remove(&id) {
                                     let response=json!({"id":request_id,"result":{"decision":if allow {"accept"} else {"decline"}}});
-                                    if stdin.write_all(format!("{response}\n").as_bytes()).await.is_err(){let _=reply.send(Err("Conexão encerrada"));break;}
+                                    if stdin.write_all(format!("{response}\n").as_bytes()).await.is_err(){let _=reply.send(Err(tr!("Connection closed", "Conexão encerrada")));break;}
                                     event(json!({"method":"forge/permissionResolved","params":{"id":id}}));
                                     let _=reply.send(Ok(Value::Null));
-                                } else {let _=reply.send(Err(crate::questions::STALE));}
+                                } else {let _=reply.send(Err(crate::questions::stale()));}
                                 continue;
                             }
                             Outgoing::Answer { id, thread, answers, reply } => {
                                 let result = questions.get(&id)
                                     .filter(|(_, request)| request.thread_id == thread)
-                                    .ok_or(crate::questions::STALE)
+                                    .ok_or(crate::questions::stale())
                                     .and_then(|(_, request)| crate::questions::response(request, answers));
                                 match result {
                                     Ok(result) => {
                                         let (request_id, _) = questions.remove(&id).unwrap();
                                         let bytes = format!("{}\n", json!({"id":request_id,"result":result}));
                                         if stdin.write_all(bytes.as_bytes()).await.is_err() {
-                                            let _ = reply.send(Err("A conexão com o Codex foi encerrada."));
+                                            let _ = reply.send(Err(tr!("The connection to Codex was closed.", "A conexão com o Codex foi encerrada.")));
                                             break;
                                         }
                                         let _ = reply.send(Ok(Value::Null));
@@ -152,7 +184,7 @@ impl Transport {
                         let line = match line {
                             Some(Ok(line)) => line,
                             Some(Err(LinesCodecError::MaxLineLengthExceeded)) => {
-                                failure = OVERSIZED_REPLY;
+                                failure = oversized_reply();
                                 break;
                             }
                             _ => break,
@@ -209,7 +241,7 @@ impl Transport {
                                 // Protocol initialization requires a notification, not another request.
                                 if method == "initialize" && stdin.write_all(b"{\"method\":\"initialized\",\"params\":{}}\n").await.is_err() { break; }
                                 let _ = reply.send(Ok(result.clone()));
-                            } else { let _ = reply.send(Err("Resposta incompatível do Codex.")); }
+                            } else { let _ = reply.send(Err(tr!("Incompatible reply from Codex.", "Resposta incompatível do Codex."))); }
                         }
                     }
                 }
@@ -244,13 +276,13 @@ impl Transport {
                     reply,
                 }))
                 .await
-                .map_err(|_| "A conexão com o Codex foi encerrada.")?;
+                .map_err(|_| tr!("The connection to Codex was closed.", "A conexão com o Codex foi encerrada."))?;
             response
                 .await
-                .map_err(|_| "A conexão com o Codex foi encerrada.")?
+                .map_err(|_| tr!("The connection to Codex was closed.", "A conexão com o Codex foi encerrada."))?
         })
         .await
-        .map_err(|_| "O Codex não confirmou a solicitação. Reconecte para conferir o histórico antes de reenviar.")?
+        .map_err(|_| tr!("Codex didn't confirm the request. Reconnect to check the history before sending again.", "O Codex não confirmou a solicitação. Reconecte para conferir o histórico antes de reenviar."))?
     }
 
     pub async fn answer(
@@ -269,13 +301,26 @@ impl Transport {
                     reply,
                 })
                 .await
-                .map_err(|_| "A conexão com o Codex foi encerrada.")?;
-            response
-                .await
-                .map_err(|_| "A conexão com o Codex foi encerrada.")?
+                .map_err(|_| {
+                    tr!(
+                        "The connection to Codex was closed.",
+                        "A conexão com o Codex foi encerrada."
+                    )
+                })?;
+            response.await.map_err(|_| {
+                tr!(
+                    "The connection to Codex was closed.",
+                    "A conexão com o Codex foi encerrada."
+                )
+            })?
         })
         .await
-        .map_err(|_| "O envio não foi confirmado. Confira a conversa antes de tentar novamente.")?
+        .map_err(|_| {
+            tr!(
+                "The send wasn't confirmed. Check the conversation before trying again.",
+                "O envio não foi confirmado. Confira a conversa antes de tentar novamente."
+            )
+        })?
     }
 
     pub async fn permission(&self, id: String, allow: bool) -> Reply {
@@ -283,11 +328,16 @@ impl Transport {
         self.requests
             .send(Outgoing::Permission { id, allow, reply })
             .await
-            .map_err(|_| "Conexão encerrada")?;
+            .map_err(|_| tr!("Connection closed", "Conexão encerrada"))?;
         tokio::time::timeout(REQUEST_TIMEOUT, response)
             .await
-            .map_err(|_| "A resposta não foi confirmada")?
-            .map_err(|_| "Conexão encerrada")?
+            .map_err(|_| {
+                tr!(
+                    "The reply wasn't confirmed",
+                    "A resposta não foi confirmada"
+                )
+            })?
+            .map_err(|_| tr!("Connection closed", "Conexão encerrada"))?
     }
 }
 
@@ -298,9 +348,9 @@ fn classify_rejection(method: &str, error: &Value) -> &'static str {
             message.starts_with("thread ") && message.ends_with(" already has an active writer")
         })
     {
-        THREAD_IN_USE
+        thread_in_use()
     } else {
-        REQUEST_REJECTED
+        request_rejected()
     }
 }
 
@@ -312,12 +362,16 @@ mod tests {
     fn active_writer_rejection_is_distinct_without_exposing_protocol_detail() {
         let error =
             json!({"code":-32600,"message":"thread private-id already has an active writer"});
-        assert_eq!(classify_rejection("thread/resume", &error), THREAD_IN_USE);
-        assert!(!THREAD_IN_USE.contains("private-id"));
-        assert_eq!(classify_rejection("thread/read", &error), REQUEST_REJECTED);
+        let _lang = crate::i18n::pin_english();
+        assert_eq!(classify_rejection("thread/resume", &error), thread_in_use());
+        assert!(!thread_in_use().contains("private-id"));
+        assert_eq!(
+            classify_rejection("thread/read", &error),
+            request_rejected()
+        );
         assert_eq!(
             classify_rejection("thread/resume", &json!({"code":-32600,"message":"other"})),
-            REQUEST_REJECTED
+            request_rejected()
         );
     }
 
@@ -339,7 +393,8 @@ mod tests {
             lines.next().await,
             Some(Err(LinesCodecError::MaxLineLengthExceeded))
         ));
-        assert!(OVERSIZED_REPLY.contains("Nada foi apagado"));
+        let _lang = crate::i18n::pin_english();
+        assert!(oversized_reply().contains("Nothing was deleted"));
     }
 
     #[tokio::test]

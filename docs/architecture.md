@@ -1,6 +1,6 @@
 # Forge architecture
 
-Current implementation, reviewed 2026-10-26. Decisions are recorded in
+Current implementation, reviewed 2026-10-31. Decisions are recorded in
 [ADRs](adr/README.md). Product intent and vocabulary live in [CONTEXT](../CONTEXT.md).
 
 ## Components and ownership
@@ -13,7 +13,9 @@ Current implementation, reviewed 2026-10-26. Decisions are recorded in
 | Workspace | Geometry, stacking, shared chrome, themes and native preview clipping | `workspace.rs`, `appearance.rs` |
 | Artifact presentation | File selection, image/text decoding, watched previews and HTML WebView | `artifacts.rs`, `media.rs`, `preview.rs` |
 | Host adapter | Discovery, connection, protocol transport, history and questions | `host.rs`, `codex_transport.rs`, `history.rs`, `questions.rs` |
-| Codex host | Authentication, conversation history, models, tool execution and real permissions | External installed host |
+| ACP and API connections | ACP v1 transport/history, connection selection and Windows API-key vault | `acp.rs`, `connection.rs`, `connections.rs` |
+| Work-record MCP bridge | Bound work tool for ACP hosts; no execution tools | `work_server.rs`, executable `--work-server` mode |
+| Execution hosts | Authentication, conversation history, models, tools and actual permissions | Installed Codex, Claude Agent ACP, OpenCode |
 
 The two packages are Rust. GPUI Kit supplies native controls and theme support.
 Wry/WebView2 displays HTML artifacts inside the result pane; it does not render
@@ -69,9 +71,25 @@ Blocking structured questions use the host protocol. Async questions enable the
 ordinary composer during the active turn; submitting the answer uses the existing
 durable send path. There is no additional question engine or execution queue.
 
-The current integration uses installed Codex app-server over stdio and one dynamic
-tool. This API requires compatibility maintenance. Host errors are translated into
-useful next actions without silently retrying side effects or broadening access.
+Codex uses app-server stdio and one dynamic tool. ACP v1 hosts use newline-delimited
+JSON-RPC and receive the same work-record tool through a stdio MCP server. OpenCode
+executes API-backed work for Anthropic, OpenRouter, DeepSeek and Moonshot/Kimi;
+Claude Agent ACP uses the installed Claude agent's authentication. Both are
+separate installed dependencies. Native settings select the connection and model;
+API keys go to Windows Credential Manager and the selected child's environment.
+Provider APIs are not called directly by the durable core.
+
+Sessions bind to a host identity (legacy profiles mean Codex). Resuming against a
+different connection is blocked. ACP replay renders host history, but an unknown
+submission stays pending until explicit resolution because ACP v1 does not supply
+the inactive-thread/boundary evidence used by Codex reconciliation. No adapter
+automatically replays unknown effects. These protocols need compatibility
+maintenance; controlled peers do not certify every model/service version.
+
+Connection setup is shown only for a conversation without a saved host session.
+Errors, questions, permissions, setup and references share a scrollable notices
+area. The composer stays outside it; long drafts scroll within its two-line growth
+limit so notices cannot displace it at the minimum panel height.
 
 ## Storage and presentation
 
@@ -79,6 +97,10 @@ useful next actions without silently retrying side effects or broadening access.
 variable is set; otherwise the default is `%LOCALAPPDATA%/ForgeNative/forge.sqlite3`.
 Layout and appearance preferences are
 device-local; theme changes do not rewrite the agreement or layout.
+`i18n.rs` holds the process-wide interface language (English or Brazilian
+Portuguese, from `FORGE_LANG`, the saved `language` preference or the OS) and the
+`tr!`/`tf!` macros that pick the text at render time; the agent's own replies
+follow whatever language the person writes in.
 User artifacts remain ordinary files in their project. Attachment imports use
 background work so large files do not block the composer. HTML previews use a
 project-scoped read-only origin, file watching and separate browser cache.
@@ -87,6 +109,15 @@ hidden and dependency/build directories. It can show work in progress before a
 delivery record exists. Once selected, the artifact's watcher drives refreshes
 while the host continues working; no second execution loop or model strategy is
 introduced. Rapid changes are coalesced with a 600 ms minimum refresh interval.
+
+The result pane also shows observable work during a turn. Codex tool items and
+ACP tool-call updates project into a bounded, in-memory activity list; omitted ACP
+fields retain their previous values. Tool inputs, outputs and reasoning text are
+not copied into this list. Unconfirmed actions remain unconfirmed when the turn
+ends or disconnects. Existing file watchers report the most recent supported file
+change independently of agent events, including before a preview exists. These
+observations do not imply artifact correctness or a validated delivery. There is
+no development server, automatic build or additional execution/history system.
 
 The current design system defines Obsidiana, Pintura and Maré, with native controls,
 icons, typography, layered surfaces and two local texture assets. The panes can

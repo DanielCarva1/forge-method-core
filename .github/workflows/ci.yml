@@ -22,9 +22,9 @@ jobs:
       - run: cargo clippy -p forge-desktop --bin forge-desktop --locked -- -D warnings
       - run: cargo test -p forge-core --lib tests::delivery_atomically_replaces_agreement_and_preserves_history --locked -- --exact
       - run: cargo test -p forge-desktop --lib attachments::tests::images_are_multimodal_inputs_and_missing_files_are_not_silently_omitted --locked -- --exact
-      - name: Native UI regression checks (simulated GPUI platform)
+      - name: Native UI and provider regression checks (simulated GPUI and controlled ACP)
         shell: pwsh
-        run: ./scripts/test-desktop.ps1 -Area Independent,Layout,Conversation -Online
+          run: ./scripts/test-desktop.ps1 -Area Independent,Layout,Conversation,Models,Activity,Connection,Providers -Online
       - run: cargo build -p forge-desktop --release --locked
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

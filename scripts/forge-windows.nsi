@@ -5,7 +5,7 @@ Unicode true
   !error "Pass /DPACKAGE=<prepared package directory>"
 !endif
 !ifndef VERSION
-  !define VERSION "0.2.0"
+  !define VERSION "0.3.0"
 !endif
 !ifndef OUTPUT
   !define OUTPUT "${PACKAGE}\Forge-Setup.exe"
@@ -20,16 +20,27 @@ SetCompressor /SOLID lzma
 ShowInstDetails show
 ShowUninstDetails show
 
-!define MUI_WELCOMEPAGE_TITLE "Instalar o Forge"
-!define MUI_WELCOMEPAGE_TEXT "Converse com um agente de IA para criar e revisar arquivos.$\r$\n$\r$\nVocê poderá conectar sua conta Codex dentro do aplicativo. Projetos e conversas existentes serão preservados."
+; Language IDs are numeric so the strings can be declared before the pages
+; (1033 = English, default and first; 1046 = Brazilian Portuguese).
+; The installer picks the language from the Windows UI language automatically.
+LangString WelcomeTitle 1033 "Install Forge"
+LangString WelcomeTitle 1046 "Instalar o Forge"
+LangString WelcomeText 1033 "Create things by chatting with an AI agent.$\r$\n$\r$\nAfter installing, connect an agent inside the app: Codex with your ChatGPT account, Claude with your Claude account, or an API key from Anthropic, OpenRouter, DeepSeek or Kimi. Your existing projects and conversations are kept."
+LangString WelcomeText 1046 "Converse com um agente de IA para criar e revisar arquivos.$\r$\n$\r$\nDepois de instalar, conecte um agente dentro do aplicativo: Codex com sua conta ChatGPT, Claude com sua conta Claude ou uma chave de API da Anthropic, OpenRouter, DeepSeek ou Kimi. Projetos e conversas existentes serão preservados."
+LangString FinishText 1033 "Open Forge Native from the Start menu. A short guide (README.html) is in the install folder.$\r$\n$\r$\nTo update, run the installer of the next version. Your projects and conversations are stored separately from the program."
+LangString FinishText 1046 "Abra Forge Native pelo menu Iniciar. Um guia curto (LEIA-ME.html) está na pasta de instalação.$\r$\n$\r$\nPara atualizar, execute o instalador da próxima versão. Seus projetos e conversas ficam separados do programa."
+
+!define MUI_WELCOMEPAGE_TITLE "$(WelcomeTitle)"
+!define MUI_WELCOMEPAGE_TEXT "$(WelcomeText)"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "${PACKAGE}\LICENSE"
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_FINISHPAGE_TEXT "Abra Forge Native pelo menu Iniciar.$\r$\n$\r$\nPara atualizar, execute o instalador da próxima versão. Seus projetos e conversas ficam separados do programa."
+!define MUI_FINISHPAGE_TEXT "$(FinishText)"
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "PortugueseBR"
 
 Section "Forge"
@@ -38,6 +49,7 @@ Section "Forge"
   File "${PACKAGE}\forge-desktop.exe"
   File "${PACKAGE}\LICENSE"
   File "${PACKAGE}\manifest.json"
+  File "${PACKAGE}\README.html"
   File "${PACKAGE}\LEIA-ME.html"
   File /r "${PACKAGE}\licenses"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
@@ -57,6 +69,7 @@ Section "Uninstall"
   Delete "$INSTDIR\forge-desktop.exe"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\manifest.json"
+  Delete "$INSTDIR\README.html"
   Delete "$INSTDIR\LEIA-ME.html"
   !include "${PACKAGE}\uninstall-licenses.nsh"
   Delete "$INSTDIR\Uninstall.exe"

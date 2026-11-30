@@ -1,4 +1,5 @@
 //! File presentation and a read-only, project-scoped browser origin.
+use crate::tr;
 use anyhow::{Context, Result, ensure};
 use std::path::{Path, PathBuf};
 
@@ -14,15 +15,19 @@ impl Target {
     pub fn resolve(root: &Path, reference: &str) -> Result<Self> {
         if reference.starts_with("http://") || reference.starts_with("https://") {
             let url = url::Url::parse(reference)?;
-            ensure!(url.host_str().is_some(), "Endereço de prévia inválido");
+            ensure!(
+                url.host_str().is_some(),
+                tr!("Invalid preview address", "Endereço de prévia inválido")
+            );
             return Ok(Self::Web {
                 url: url.into(),
                 root: None,
             });
         }
-        let path = local_path(root, reference).canonicalize().context(
-            "O arquivo ainda não está disponível. Aguarde a criação ou escolha outro resultado.",
-        )?;
+        let path = local_path(root, reference).canonicalize().context(tr!(
+            "The file isn't available yet. Wait for it to be created, or choose another result.",
+            "O arquivo ainda não está disponível. Aguarde a criação ou escolha outro resultado."
+        ))?;
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
@@ -88,7 +93,10 @@ pub fn local_path(root: &Path, target: &str) -> PathBuf {
 pub fn read_text(path: &Path) -> Result<String> {
     ensure!(
         path.metadata()?.len() <= 2 * 1024 * 1024,
-        "Este arquivo é grande para a prévia. Use Abrir fora do Forge."
+        tr!(
+            "This file is too large to preview. Use Open outside Forge.",
+            "Este arquivo é grande para a prévia. Use Abrir fora do Forge."
+        )
     );
     let text = std::fs::read_to_string(path)?;
     if path.extension().is_some_and(|e| e == "md") {
@@ -112,23 +120,26 @@ pub fn resource(root: &Path, uri: &str) -> Result<(Vec<u8>, String)> {
     ensure!(
         (url.scheme() == "forge-preview" && url.host_str() == Some("localhost"))
             || (url.scheme() == "http" && url.host_str() == Some("forge-preview.localhost")),
-        "Origem inválida"
+        tr!("Invalid origin", "Origem inválida")
     );
     let relative =
         percent_encoding::percent_decode_str(url.path().trim_start_matches('/')).decode_utf8()?;
     ensure!(
         !relative.contains('\\') && !relative.contains(':') && !relative.contains('\0'),
-        "Caminho inválido"
+        tr!("Invalid path", "Caminho inválido")
     );
     let root = root.canonicalize()?;
     let path = root.join(relative.as_ref()).canonicalize()?;
     ensure!(
         path.starts_with(&root) && path.is_file(),
-        "Arquivo fora do projeto"
+        tr!("File is outside the project", "Arquivo fora do projeto")
     );
     ensure!(
         path.metadata()?.len() <= 64 * 1024 * 1024,
-        "Arquivo grande demais para a prévia"
+        tr!(
+            "File is too large to preview",
+            "Arquivo grande demais para a prévia"
+        )
     );
     Ok((
         std::fs::read(&path)?,

@@ -1,4 +1,5 @@
 //! Files attached to a message. No model strategy or separate transcript store.
+use crate::tf;
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -18,15 +19,17 @@ pub fn input(text: &str, attachments: &[String]) -> Result<Vec<Value>> {
     for path in attachments {
         ensure!(
             Path::new(path).is_file(),
-            "O anexo não está disponível: {path}"
+            tf!(
+                "The attachment isn't available: {path}",
+                "O anexo não está disponível: {path}"
+            )
         );
         let path = dunce::simplified(Path::new(path)).to_string_lossy();
         if is_image(&path) {
             input.push(json!({"type":"localImage","path":path}));
         } else {
-            input.push(
-                json!({"type":"text","text":format!("Arquivo anexado como referência: {path}")}),
-            );
+            input
+                .push(json!({"type":"text","text":format!("Attached file for reference: {path}")}));
         }
     }
     Ok(input)
