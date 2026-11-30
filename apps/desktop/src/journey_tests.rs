@@ -119,7 +119,7 @@ impl Fixture {
 
     fn complete(&mut self, store: &Store, work: &Work, step: usize) -> Result<()> {
         let current = store.read(&work.id)?;
-        store.tool(&work.id, json!({"operation":"deliver","revision":current.revision,
+        store.tool(&work.id, &json!({"operation":"deliver","revision":current.revision,
             "objective":if step == 0 {"Neighborhood meeting at 6:30 PM"} else {"Readers' meeting at 8:00 PM"},
             "done_when":["Working page and confirmation"],
             "delivery":{"summary":"Page ready", "observations":["Controlled test fixture"], "artifacts":["index.html","note.txt"]}}))?;
@@ -212,7 +212,7 @@ fn run(live: bool) -> Result<()> {
                     loop {
                         view.read_with(cx, |app, _| healthy(app))?;
                         if step == 0 && !image_checked {
-                            let has_image = view.read_with(cx, |app, _| app.messages.iter().any(|m| m.role == "user" && !m.images.is_empty()));
+                            let has_image = view.read_with(cx, |app, _| app.messages.iter().any(|m| m.role == Role::User && !m.images.is_empty()));
                             if has_image && store.session(&work.id)?.attachments.is_empty() && Path::new(&work.root).join("index.html").is_file() {
                                 view.update(cx, |app, cx| { app.scroll.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) }); app.panes.as_ref().unwrap().conversation.update(cx, |_, cx| cx.notify()); });
                                 let point = handle.update(cx, |_, window, cx| -> Result<_> {
@@ -281,7 +281,7 @@ fn run(live: bool) -> Result<()> {
                     previous_revision = current.revision;
                 }
                 if live {
-                    let text = view.read_with(cx, |app, _| app.messages.iter().filter(|m| m.role == "agent").map(|m| m.text.to_lowercase()).collect::<Vec<_>>().join(" "));
+                    let text = view.read_with(cx, |app, _| app.messages.iter().filter(|m| m.role == Role::Agent).map(|m| m.text.to_lowercase()).collect::<Vec<_>>().join(" "));
                     ensure!(text.contains("blue") && text.contains("red") && text.contains("circle"), "Real model did not describe the image fixture");
                 }
                 ensure!(image_checked, "Image was never visibly rendered and opened");
@@ -301,10 +301,10 @@ fn run(live: bool) -> Result<()> {
                     view.update(cx, |app, _| { app.commands = Some(tx); app.rx = Some(rx); });
                     events.send(Event::Ready { thread: initial_thread.clone().unwrap(), messages })?;
                     fixture.commands = commands; fixture.events = events;
-                } else { view.update(cx, |app, cx| app.connect(cx)); }
+                } else { view.update(cx, super::Forge::connect); }
                 wait_until(cx, "reconnect with history and image", 100, |cx| view.read_with(cx, |app, _| {
                     healthy(app)?;
-                    Ok(app.ready && app.messages.iter().filter(|m| m.role == "user").count() == 2 && app.messages.iter().any(|m| m.role == "user" && !m.images.is_empty()))
+                    Ok(app.ready && app.messages.iter().filter(|m| m.role == Role::User).count() == 2 && app.messages.iter().any(|m| m.role == Role::User && !m.images.is_empty()))
                 })).await?;
                 ensure!(store.session(&work.id)?.thread == initial_thread && store.session(&work.id)?.draft == "Idea for the next revision", "Reconnect changed the thread or draft");
                 ensure!(store.read(&work.id)?.revision == previous_revision, "Reconnect changed delivery or resubmitted work");

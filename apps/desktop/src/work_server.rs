@@ -19,9 +19,9 @@ pub fn dispatch(store: &Store, work: &str, request: &Value) -> Value {
             json!({"tools":[{"name":spec["name"],"description":spec["description"],"inputSchema":spec["inputSchema"]}]})
         }
         "tools/call" if request["params"]["name"] == "forge_work" => {
-            match store.tool(work, request["params"]["arguments"].clone()) {
+            match store.tool(work, &request["params"]["arguments"]) {
                 Ok(value) => {
-                    json!({"content":[{"type":"text","text":serde_json::to_string(&value).unwrap()}]})
+                    json!({"content":[{"type":"text","text":serde_json::to_string(&value).expect("Work serializes to JSON")}]})
                 }
                 Err(_) => {
                     json!({"isError":true,"content":[{"type":"text","text":"Work update rejected. Read the current revision and check the operation's required fields."}]})

@@ -1,3 +1,4 @@
+#![allow(clippy::cast_possible_truncation)] // Test-only pixel probes.
 use super::*;
 use core::prelude::v1::test;
 use serde_json::json;
@@ -26,8 +27,8 @@ fn activity_updates_preserve_preview_draft_and_handle_interruption(cx: &mut Test
             result.preview = preview::Preview::text("Existing result".into(),"Keep visible".into());
             cx.notify();
         });
-        this.protocol_event(json!({"method":"turn/started","params":{"turn":{"id":"turn"}}}));
-        this.protocol_event(json!({"method":"item/started","params":{"item":{"id":"edit","type":"fileChange","changes":[{"path":"index.html"}]}}}));
+        this.protocol_event(&json!({"method":"turn/started","params":{"turn":{"id":"turn"}}}));
+        this.protocol_event(&json!({"method":"item/started","params":{"item":{"id":"edit","type":"fileChange","changes":[{"path":"index.html"}]}}}));
         this.publish(cx);
     }));
     let settle = |visual: &mut VisualTestContext| {
@@ -42,13 +43,13 @@ fn activity_updates_preserve_preview_draft_and_handle_interruption(cx: &mut Test
     settle(visual);
     assert!(visual.debug_bounds("activity-details").is_some());
     visual.update(|_,cx| view.update(cx,|this,cx| {
-        this.protocol_event(json!({"method":"forge/toolActivity","params":{"toolCallId":"test","kind":"execute","status":"in_progress"}}));
-        this.protocol_event(json!({"method":"forge/permission","params":{"id":"p","request":{"reason":"Needs approval"}}}));
+        this.protocol_event(&json!({"method":"forge/toolActivity","params":{"toolCallId":"test","kind":"execute","status":"in_progress"}}));
+        this.protocol_event(&json!({"method":"forge/permission","params":{"id":"p","request":{"reason":"Needs approval"}}}));
         this.publish(cx);
         assert!(this.result().read(cx).activity_waiting);
         assert_eq!(this.result().read(cx).activity.headline(),"Running a command");
-        this.protocol_event(json!({"method":"item/completed","params":{"item":{"id":"edit","type":"fileChange","status":"completed"}}}));
-        this.protocol_event(json!({"method":"turn/completed","params":{"turn":{"status":"interrupted"}}}));
+        this.protocol_event(&json!({"method":"item/completed","params":{"item":{"id":"edit","type":"fileChange","status":"completed"}}}));
+        this.protocol_event(&json!({"method":"turn/completed","params":{"turn":{"status":"interrupted"}}}));
         this.publish(cx);
         let result = this.result();
         let result = result.read(cx);
@@ -324,7 +325,7 @@ fn independent_panes_update_together_without_invalidating_siblings(cx: &mut Test
         let before = counts(visual);
         visual.update(|_, cx| view.update(cx, |app, cx| {
             match pane {
-                0 => app.protocol_event(json!({"method":"item/agentMessage/delta","params":{"itemId":"stream","delta":"More text "}})),
+                0 => app.protocol_event(&json!({"method":"item/agentMessage/delta","params":{"itemId":"stream","delta":"More text "}})),
                 1 => app.result().update(cx, |result, cx| { result.preview.content = preview::Content::Text("Changed preview".into()); cx.notify(); }),
                 2 => { store.create(dir.path(), "Another creation").unwrap(); app.refresh(); },
                 3 => { app.work.as_mut().unwrap().done_when.push("Visible criterion".into()); },
@@ -351,8 +352,8 @@ fn independent_panes_update_together_without_invalidating_siblings(cx: &mut Test
     // Interleave a stream, a preview, a changing agreement and a growing creation list.
     for tick in 0..12 {
         visual.update(|_, cx| view.update(cx, |app, cx| {
-            app.protocol_event(json!({"method":"item/agentMessage/delta","params":{"itemId":"stream","delta":format!("{tick} ")}}));
-            app.result().update(cx, |result, cx| { result.preview.content = preview::Content::Text(format!("Preview {tick}")); cx.notify(); });
+            app.protocol_event(&json!({"method":"item/agentMessage/delta","params":{"itemId":"stream","delta":format!("{tick} ")}}));
+            app.result().update(cx, |result, cx| { result.preview.content = preview::Content::Text(format!("Preview {tick}").into()); cx.notify(); });
             store.create(dir.path(), &format!("Creation {tick}")).unwrap();
             app.refresh();
             app.work.as_mut().unwrap().done_when = vec![format!("Criterion {tick}")];
@@ -458,7 +459,7 @@ fn composer_keyboard_sends_once_and_respects_pending_interactions(cx: &mut TestA
     );
     visual.update(|window, cx| {
         view.update(cx, |this, cx| {
-            this.protocol_event(json!({"method":"item/completed","params":{"item":{
+            this.protocol_event(&json!({"method":"item/completed","params":{"item":{
                 "type":"agentMessage","id":"async-choice","delivery":"async",
                 "text":"Which tone? Warm or Festive?",
                 "questions":[{"title":"Which tone?","options":["Warm","Festive"]}]
@@ -562,7 +563,7 @@ fn embedded_history_image_renders_and_opens_without_http(cx: &mut TestAppContext
     visual.update(|_, cx| view.update(cx, |this, cx| {
         this.messages = forge_desktop::history::messages_from_turns(&[json!({
             "status":"completed", "items":[{"type":"userMessage", "id":"inline-reference", "content":[{"type":"image","url":reference}]}]
-        })]).unwrap();
+        })]).unwrap().into_iter().map(Arc::new).collect();
         this.open_reference(&reference, cx);
     }));
     visual.run_until_parked();
@@ -639,11 +640,12 @@ fn long_conversation_keeps_tail_and_can_scroll_back(cx: &mut TestAppContext) {
             this.messages = (0..2000)
                 .map(|i| Message {
                     id: format!("m{i}"),
-                    role: "agent",
+                    role: Role::Agent,
                     text: format!("Message **{i}**: a creation being revised."),
                     incomplete: false,
                     images: vec![],
                 })
+                .map(Arc::new)
                 .collect();
             cx.notify();
         })
@@ -676,7 +678,7 @@ fn long_conversation_keeps_tail_and_can_scroll_back(cx: &mut TestAppContext) {
         "Old history can still be read"
     );
     visual.update(|_,cx| view.update(cx, |this,cx| {
-        this.protocol_event(json!({"method":"item/agentMessage/delta","params":{"itemId":"m1999","delta":"More text streamed at the end."}}));
+        this.protocol_event(&json!({"method":"item/agentMessage/delta","params":{"itemId":"m1999","delta":"More text streamed at the end."}}));
         cx.notify();
     }));
     visual.run_until_parked();
@@ -742,10 +744,10 @@ fn native_history_and_import_keep_input_responsive() -> Result<()> {
         view.update(cx, |this, cx| {
             this.ready = true;
             this.messages = (0..2000).map(|i| Message {
-                id: format!("m{i}"), role: "agent",
+                id: format!("m{i}"), role: Role::Agent,
                 text: format!("Message **{i}**: a creation being revised."), incomplete: false,
                 images: if i % 50 == 0 { vec![reference.to_string_lossy().into_owned()] } else { vec![] },
-            }).collect();
+            }).map(Arc::new).collect();
             this.scroll.reset(2000);
             cx.notify();
         });
@@ -876,7 +878,7 @@ fn native_preview_renders_assets_refreshes_and_hides() {
                         handle.update(cx, |_,window,cx| {
                             window.draw(cx).clear(cx);
                             view.update(cx, |this,cx| {
-                                this.protocol_event(json!({"method":"item/agentMessage/delta","params":{"itemId":"preview-stream","delta":"Working "}}));
+                                this.protocol_event(&json!({"method":"item/agentMessage/delta","params":{"itemId":"preview-stream","delta":"Working "}}));
                                 this.work.as_mut().unwrap().done_when = vec![format!("Preview shows {expected}")];
                                 this.follow_preview(cx);
                                 if let preview::Content::Error(message) = &this.preview(cx).content { panic!("{message}"); }
@@ -918,9 +920,10 @@ fn native_preview_renders_assets_refreshes_and_hides() {
                         {
                             use windows::Win32::{Foundation::HWND,Graphics::Gdi::*};
                             use wry::WebViewExtWindows;
+                            // SAFETY: test-only GDI probe of the live preview child window.
                             unsafe {
                                 let mut child = HWND::default();
-                                browser.controller().ParentWindow(&mut child).map_err(|e|e.to_string())?;
+                                browser.controller().ParentWindow(&raw mut child).map_err(|e|e.to_string())?;
                                 let region = CreateRectRgn(0,0,0,0);
                                 GetWindowRgn(child,region);
                                 let scale = window.scale_factor();
@@ -949,13 +952,14 @@ fn native_preview_renders_assets_refreshes_and_hides() {
                         use windows::Win32::{Foundation::{HWND,RECT}, Graphics::Gdi::*};
                         use wry::WebViewExtWindows;
                         let browser = view.read(cx).preview(cx).browser.as_ref().unwrap().read(cx);
+                        // SAFETY: test-only GDI probe of the live preview child window.
                         unsafe {
                             let mut child = HWND::default();
-                            browser.controller().ParentWindow(&mut child).map_err(|e|e.to_string())?;
+                            browser.controller().ParentWindow(&raw mut child).map_err(|e|e.to_string())?;
                             let region = CreateRectRgn(0,0,0,0);
                             let kind = GetWindowRgn(child,region);
                             let mut rect = RECT::default();
-                            GetRgnBox(region,&mut rect);
+                            GetRgnBox(region,&raw mut rect);
                             let _ = DeleteObject(region.into());
                             if kind != NULLREGION { return Err(format!("Floating conversation did not cover native browser: {rect:?}")); }
                         }
@@ -1003,9 +1007,10 @@ fn native_preview_renders_assets_refreshes_and_hides() {
                         use windows::Win32::{Foundation::HWND,Graphics::Gdi::*};
                         use wry::WebViewExtWindows;
                         let browser = view.read(cx).preview(cx).browser.as_ref().unwrap().read(cx);
+                        // SAFETY: test-only GDI probe of the live preview child window.
                         unsafe {
                             let mut child = HWND::default();
-                            browser.controller().ParentWindow(&mut child).map_err(|e|e.to_string())?;
+                            browser.controller().ParentWindow(&raw mut child).map_err(|e|e.to_string())?;
                             let region = CreateRectRgn(0,0,0,0);
                             let kind = GetWindowRgn(child,region);
                             let bounds = browser.bounds();
@@ -1140,7 +1145,7 @@ fn long_permission_keeps_decisions_and_composer_visible(cx: &mut TestAppContext)
                         "Only host acknowledgment removes the request"
                     );
                     this.protocol_event(
-                        json!({"method":"forge/permissionResolved","params":{"id":id}}),
+                        &json!({"method":"forge/permissionResolved","params":{"id":id}}),
                     );
                     cx.notify();
                 })
@@ -1336,16 +1341,16 @@ fn connection_notices_preserve_composer_and_distinguish_existing_sessions(cx: &m
 fn concurrent_interactions_remain_available_until_their_own_resolution(cx: &mut TestAppContext) {
     with_forge(cx, |this, _, _| {
         for id in ["1", "2"] {
-            this.protocol_event(json!({"method":"forge/permission","params":{"id":id,"request":{"command":"example"}}}));
-            this.protocol_event(json!({"method":"forge/questions","params":{"id":id,"questions":{"threadId":"t","turnId":"r","questions":[{"id":"q","header":"Choice","question":"Which?","options":null}]}}}));
+            this.protocol_event(&json!({"method":"forge/permission","params":{"id":id,"request":{"command":"example"}}}));
+            this.protocol_event(&json!({"method":"forge/questions","params":{"id":id,"questions":{"threadId":"t","turnId":"r","questions":[{"id":"q","header":"Choice","question":"Which?","options":null}]}}}));
         }
         assert_eq!(this.permission.len(), 2);
         assert_eq!(this.question.len(), 2);
-        this.protocol_event(json!({"method":"forge/permissionResolved","params":{"id":"1"}}));
-        this.protocol_event(json!({"method":"forge/questionsResolved","params":{"id":"1"}}));
+        this.protocol_event(&json!({"method":"forge/permissionResolved","params":{"id":"1"}}));
+        this.protocol_event(&json!({"method":"forge/questionsResolved","params":{"id":"1"}}));
         assert_eq!(this.permission.front().unwrap().0, "2");
         assert_eq!(this.question.front().unwrap().0, "2");
-        this.protocol_event(json!({"method":"forge/questionsResolved","params":{"id":"1"}}));
+        this.protocol_event(&json!({"method":"forge/questionsResolved","params":{"id":"1"}}));
         assert_eq!(this.question.len(), 1);
     });
 }
@@ -1364,15 +1369,15 @@ fn host_failure_guidance_preserves_uncertain_send_and_never_resubmits(cx: &mut T
         this.commands = Some(sender);
         this.ready = true;
         this.busy = true;
-        this.protocol_event(json!({"method":"error","params":{"willRetry":true,"error":{"message":"retrying","codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":503}}}}}));
+        this.protocol_event(&json!({"method":"error","params":{"willRetry":true,"error":{"message":"retrying","codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":503}}}}}));
         assert!(this.busy);
         assert!(this.error.is_none());
         assert!(this.status.contains("no need to resend"));
-        this.protocol_event(json!({"method":"turn/completed","params":{"turn":{"status":"failed","error":{"message":"limit","codexErrorInfo":"usageLimitExceeded"}}}}));
+        this.protocol_event(&json!({"method":"turn/completed","params":{"turn":{"status":"failed","error":{"message":"limit","codexErrorInfo":"usageLimitExceeded"}}}}));
         assert!(!this.busy);
         assert!(this.error.as_ref().unwrap().contains("usage limit"));
         let reason = this.error.clone();
-        this.protocol_event(json!({"method":"forge/disconnected"}));
+        this.protocol_event(&json!({"method":"forge/disconnected"}));
         assert_eq!(
             this.error, reason,
             "Disconnect must not hide the actionable cause"
@@ -1962,10 +1967,10 @@ fn capture_themes(transient: bool) {
                     if !wide {
                         let reference = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("design/materials/mare-glass.png");
                         let _ = handle.update(cx, |_, _, cx| view.update(cx, |this,cx| {
-                            this.messages = vec![
-                                Message { id: "visual-user".into(), role: "user", text: "Let's use this light as a reference for the creation.".into(), incomplete: false, images: vec![reference.to_string_lossy().into_owned()] },
-                                Message { id: "visual-agent".into(), role: "assistant", text: "The light passes through the glass and gives the space depth. We can keep that atmosphere and let the content breathe.".into(), incomplete: false, images: vec![] },
-                            ];
+                            this.messages = [
+                                Message { id: "visual-user".into(), role: Role::User, text: "Let's use this light as a reference for the creation.".into(), incomplete: false, images: vec![reference.to_string_lossy().into_owned()] },
+                                Message { id: "visual-agent".into(), role: Role::Agent, text: "The light passes through the glass and gives the space depth. We can keep that atmosphere and let the content breathe.".into(), incomplete: false, images: vec![] },
+                            ].map(Arc::new).into();
                             this.open_reference(&reference.to_string_lossy(),cx);
                         }));
                         for _ in 0..10 {

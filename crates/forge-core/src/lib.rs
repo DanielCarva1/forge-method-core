@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::{path::Path, sync::Mutex, time::Duration};
+use std::{path::Path, sync::Mutex, sync::PoisonError, time::Duration};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -98,7 +98,7 @@ impl Store {
             delivery: None,
             attachments: vec![],
         };
-        let conn = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         conn.execute(
             "INSERT INTO work VALUES (?1,?2)",
             params![work.id, serde_json::to_string(&work)?],
@@ -107,7 +107,7 @@ impl Store {
     }
 
     pub fn list(&self) -> Result<Vec<Work>> {
-        let conn = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let mut stmt = conn.prepare("SELECT body FROM work ORDER BY rowid DESC")?;
         stmt.query_map([], |r| r.get::<_, String>(0))?
             .map(|r| Ok(serde_json::from_str(&r?)?))
@@ -128,7 +128,7 @@ impl Store {
     }
 
     pub fn read(&self, id: &str) -> Result<Work> {
-        let conn = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let body: String =
             conn.query_row("SELECT body FROM work WHERE id=?1", [id], |r| r.get(0))?;
         Ok(serde_json::from_str(&body)?)
@@ -145,7 +145,7 @@ impl Store {
         expected: u64,
         delivery: Option<Delivery>,
     ) -> Result<Work> {
-        let mut conn = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let body: String = tx.query_row("SELECT body FROM work WHERE id=?1", [&next.id], |r| {
             r.get(0)
@@ -196,7 +196,7 @@ impl Store {
     }
 
     pub fn history(&self, id: &str) -> Result<Vec<Work>> {
-        let conn = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let mut stmt = conn.prepare("SELECT body FROM revision WHERE id=?1 ORDER BY revision")?;
         stmt.query_map([id], |r| r.get::<_, String>(0))?
             .map(|r| Ok(serde_json::from_str(&r?)?))
@@ -204,7 +204,7 @@ impl Store {
     }
 
     pub fn session(&self, id: &str) -> Result<Session> {
-        let conn = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let value: Option<String> = conn
             .query_row("SELECT body FROM session WHERE id=?1", [id], |r| r.get(0))
             .optional()?;
@@ -219,7 +219,7 @@ impl Store {
         id: &str,
         change: impl FnOnce(&mut Session) -> Result<()>,
     ) -> Result<()> {
-        let mut conn = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let value: Option<String> = tx
             .query_row("SELECT body FROM session WHERE id=?1", [id], |r| r.get(0))
@@ -238,7 +238,7 @@ impl Store {
     }
 
     /// Bound by the desktop to the selected work. The model cannot supply a different ID.
-    pub fn tool(&self, id: &str, args: serde_json::Value) -> Result<Work> {
+    pub fn tool(&self, id: &str, args: &serde_json::Value) -> Result<Work> {
         let mut work = self.read(id)?;
         let delivery = match args["operation"].as_str() {
             Some("read") => return Ok(work),
@@ -247,10 +247,10 @@ impl Store {
                     work.objective = s.into();
                 }
                 if let Some(v) = args.get("done_when") {
-                    work.done_when = serde_json::from_value(v.clone())?;
+                    work.done_when = Vec::deserialize(v)?;
                 }
                 if let Some(v) = args.get("status") {
-                    work.status = serde_json::from_value(v.clone())?;
+                    work.status = Status::deserialize(v)?;
                     ensure!(
                         work.status != Status::Completed,
                         "Use deliver to record completion"
@@ -264,9 +264,10 @@ impl Store {
                     .filter(|s| !s.trim().is_empty())
                     .context("Include the latest agreed objective with the delivery")?
                     .into();
-                work.done_when = serde_json::from_value(args.get("done_when")
-                    .context("Include the latest done_when with the delivery; an empty list is allowed")?.clone())?;
-                Some(serde_json::from_value(args["delivery"].clone())?)
+                work.done_when = Vec::deserialize(args.get("done_when").context(
+                    "Include the latest done_when with the delivery; an empty list is allowed",
+                )?)?;
+                Some(Delivery::deserialize(&args["delivery"])?)
             }
             _ => bail!("Expected read, update or deliver"),
         };
@@ -288,16 +289,16 @@ mod tests {
         let same = store.open_project(&dir.path().join("."))?;
         assert_eq!(work.id, same.id);
         assert_eq!(store.list()?.len(), 1);
-        store.tool(&work.id, serde_json::json!({"operation":"deliver","revision":0,"objective":"Poem","done_when":[],"delivery":{"summary":"Written"}}))?;
+        store.tool(&work.id, &serde_json::json!({"operation":"deliver","revision":0,"objective":"Poem","done_when":[],"delivery":{"summary":"Written"}}))?;
         let same = store.tool(
             &work.id,
-            serde_json::json!({"operation":"update","revision":1,"objective":"Poem"}),
+            &serde_json::json!({"operation":"update","revision":1,"objective":"Poem"}),
         )?;
         assert_eq!(same.status, Status::Completed);
         assert!(same.delivery.is_some());
         let changed = store.tool(
             &work.id,
-            serde_json::json!({"operation":"update","revision":2,"objective":"Song"}),
+            &serde_json::json!({"operation":"update","revision":2,"objective":"Song"}),
         )?;
         assert_eq!(changed.status, Status::Active);
         assert!(changed.delivery.is_none());
@@ -313,9 +314,9 @@ mod tests {
         changed.done_when = vec!["Four verses".into()];
         a.save(changed, 0)?;
         assert!(b.save(work.clone(), 0).is_err());
-        let complete = a.tool(&work.id, serde_json::json!({"operation":"deliver","revision":1,"objective":"Write a poem","done_when":["Four verses"],"delivery":{"summary":"Poem written","artifacts":["poem.txt"]}}))?;
+        let complete = a.tool(&work.id, &serde_json::json!({"operation":"deliver","revision":1,"objective":"Write a poem","done_when":["Four verses"],"delivery":{"summary":"Poem written","artifacts":["poem.txt"]}}))?;
         assert_eq!(complete.status, Status::Completed);
-        let changed = a.tool(&work.id, serde_json::json!({"operation":"update","revision":2,"objective":"Write a song","status":"active"}))?;
+        let changed = a.tool(&work.id, &serde_json::json!({"operation":"update","revision":2,"objective":"Write a song","status":"active"}))?;
         assert!(changed.delivery.is_none());
         assert_eq!(a.history(&work.id)?.len(), 3);
         Ok(())
@@ -363,7 +364,7 @@ mod tests {
         assert!(
             b.tool(
                 &work.id,
-                serde_json::json!({"operation":"deliver","revision":0,"objective":"A webpage","done_when":[],"delivery":{"summary":" "}})
+                &serde_json::json!({"operation":"deliver","revision":0,"objective":"A webpage","done_when":[],"delivery":{"summary":" "}})
             )
             .is_err()
         );
@@ -377,7 +378,7 @@ mod tests {
         let work = store.create(dir.path(), "Invitation at 18:30")?;
         let first = store.tool(
             &work.id,
-            serde_json::json!({
+            &serde_json::json!({
                 "operation":"deliver", "revision":0,
                 "objective":"Invitation at 18:30", "done_when":["Shows 18:30"],
                 "delivery":{"summary":"Original invitation", "artifacts":["invitation.html"]}
@@ -388,7 +389,7 @@ mod tests {
             "objective":"Invitation at 23:00", "done_when":["Shows 23:00"],
             "delivery":{"summary":"Revised invitation", "artifacts":["invitation.html"]}
         });
-        let next = store.tool(&work.id, revised.clone())?;
+        let next = store.tool(&work.id, &revised)?;
         assert_eq!(next.revision, first.revision + 1);
         assert_eq!(next.status, Status::Completed);
         assert_eq!(next.objective, "Invitation at 23:00");
@@ -404,12 +405,12 @@ mod tests {
             history[1].delivery.as_ref().unwrap().summary,
             "Original invitation"
         );
-        assert!(store.tool(&work.id, revised.clone()).is_err());
+        assert!(store.tool(&work.id, &revised).is_err());
         for field in ["objective", "done_when", "delivery"] {
             let mut incomplete = revised.clone();
             incomplete["revision"] = serde_json::json!(2);
             incomplete.as_object_mut().unwrap().remove(field);
-            assert!(store.tool(&work.id, incomplete).is_err());
+            assert!(store.tool(&work.id, &incomplete).is_err());
         }
         assert_eq!(
             serde_json::to_value(store.read(&work.id)?)?,

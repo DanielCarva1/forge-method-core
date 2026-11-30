@@ -46,7 +46,7 @@ pub const PROVIDERS: [(&str, &str, &str); 4] = [
 ];
 impl Connection {
     pub fn read(preferences: &serde_json::Value) -> Self {
-        serde_json::from_value(preferences["connection"].clone()).unwrap_or_default()
+        Self::deserialize(&preferences["connection"]).unwrap_or_default()
     }
     pub fn label(&self) -> &str {
         match self.agent {
@@ -55,8 +55,7 @@ impl Connection {
             Agent::Api => PROVIDERS
                 .iter()
                 .find(|p| p.0 == self.provider)
-                .map(|p| p.1)
-                .unwrap_or("API"),
+                .map_or("API", |p| p.1),
         }
     }
     pub fn identity(&self) -> String {
@@ -103,15 +102,9 @@ impl Connection {
             return Ok(path);
         }
         for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
-            for suffix in if cfg!(windows) {
-                vec![".exe"]
-            } else {
-                vec![""]
-            } {
-                let path = dir.join(format!("{name}{suffix}"));
-                if path.is_file() {
-                    return Ok(path);
-                }
+            let path = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+            if path.is_file() {
+                return Ok(path);
             }
             let npm = match self.agent {
                 Agent::Claude => {
@@ -149,8 +142,7 @@ impl Connection {
         let variable = PROVIDERS
             .iter()
             .find(|p| p.0 == self.provider)
-            .map(|p| p.2)
-            .unwrap_or("");
+            .map_or("", |p| p.2);
         Ok(std::env::var(variable)
             .ok()
             .filter(|s| !s.trim().is_empty()))
@@ -218,18 +210,17 @@ pub mod vault {
             tr!("Invalid key", "Chave inválida")
         );
         let mut target = target(provider);
-        let mut bytes = key.as_bytes().to_vec();
         let credential = CREDENTIALW {
             Type: CRED_TYPE_GENERIC,
             TargetName: PWSTR(target.as_mut_ptr()),
-            CredentialBlobSize: bytes.len() as u32,
-            CredentialBlob: bytes.as_mut_ptr(),
+            CredentialBlobSize: u32::try_from(key.len())?,
+            // CredWriteW only reads the blob.
+            CredentialBlob: key.as_ptr().cast_mut(),
             Persist: CRED_PERSIST_LOCAL_MACHINE,
             ..Default::default()
         };
-        let result = unsafe { CredWriteW(&credential, 0) };
-        bytes.fill(0);
-        result.map_err(|_| {
+        // SAFETY: every pointer in `credential` refers to a live buffer for the whole call.
+        unsafe { CredWriteW(&raw const credential, 0) }.map_err(|_| {
             anyhow::anyhow!(tr!(
                 "Couldn't save the key in Windows Credential Manager",
                 "Não foi possível salvar a chave no Gerenciador de Credenciais do Windows"
@@ -239,24 +230,26 @@ pub mod vault {
     pub fn read(provider: &str) -> Result<Option<String>> {
         let target = target(provider);
         let mut credential = std::ptr::null_mut();
+        // SAFETY: `target` is NUL-terminated and outlives the call; `credential` is an out pointer.
         match unsafe {
             CredReadW(
                 PCWSTR(target.as_ptr()),
                 CRED_TYPE_GENERIC,
                 None,
-                &mut credential,
+                &raw mut credential,
             )
         } {
             Ok(()) => {
-                let value = unsafe {
-                    String::from_utf8(
-                        std::slice::from_raw_parts(
-                            (*credential).CredentialBlob,
-                            (*credential).CredentialBlobSize as usize,
-                        )
-                        .to_vec(),
-                    )
-                };
+                // SAFETY: on success `credential` points to a valid CREDENTIALW until CredFree.
+                // An empty blob may be null, which `from_raw_parts` does not allow.
+                let value = String::from_utf8(unsafe {
+                    let c = &*credential;
+                    match c.CredentialBlobSize {
+                        0 => Vec::new(),
+                        n => std::slice::from_raw_parts(c.CredentialBlob, n as usize).to_vec(),
+                    }
+                });
+                // SAFETY: allocated by CredReadW above and freed exactly once.
                 unsafe { CredFree(credential.cast()) };
                 Ok(Some(value.map_err(|_| {
                     anyhow::anyhow!(tr!(

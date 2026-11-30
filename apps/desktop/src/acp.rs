@@ -1,7 +1,7 @@
 //! ACP v1 adapter. The agent owns tools/history; unknown submissions are never replayed.
 use crate::{
     connection::{Agent, Connection},
-    history::Message,
+    history::{Message, Role},
     host::{Command, Event},
     tr,
 };
@@ -20,7 +20,7 @@ use std::{
 use tokio::{io::AsyncWriteExt, sync::mpsc};
 use tokio_util::codec::{FramedRead, LinesCodec};
 
-fn protocol(events: &Sender<Event>, method: &str, params: Value) {
+fn protocol(events: &Sender<Event>, method: &str, params: &Value) {
     let _ = events.send(Event::Protocol(json!({"method":method,"params":params})));
 }
 async fn write(stdin: &mut tokio::process::ChildStdin, value: Value) -> Result<()> {
@@ -33,10 +33,10 @@ async fn write(stdin: &mut tokio::process::ChildStdin, value: Value) -> Result<(
     stdin.flush().await?;
     Ok(())
 }
-fn response(id: Value, result: Value) -> Value {
+fn response(id: &Value, result: &Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"result":result})
 }
-fn request(id: u64, method: &str, params: Value) -> Value {
+fn request(id: u64, method: &str, params: &Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
 }
 
@@ -58,7 +58,7 @@ fn model_change(result: &Value, session: &str, expected: &str) -> Result<Option<
         return Ok(Some(request(
             3,
             "session/set_config_option",
-            json!({"sessionId":session,"configId":id,"value":expected}),
+            &json!({"sessionId":session,"configId":id,"value":expected}),
         )));
     }
     if result["models"]["currentModelId"] == expected {
@@ -74,7 +74,7 @@ fn model_change(result: &Value, session: &str, expected: &str) -> Result<Option<
     Ok(Some(request(
         3,
         "session/set_model",
-        json!({"sessionId":session,"modelId":expected}),
+        &json!({"sessionId":session,"modelId":expected}),
     )))
 }
 
@@ -95,8 +95,8 @@ fn content(update: &Value) -> (String, Vec<String>) {
 }
 fn replay(messages: &mut Vec<Message>, update: &Value) {
     let role = match update["sessionUpdate"].as_str() {
-        Some("user_message_chunk") => "user",
-        Some("agent_message_chunk") => "agent",
+        Some("user_message_chunk") => Role::User,
+        Some("agent_message_chunk") => Role::Agent,
         _ => return,
     };
     let (text, images) = content(update);
@@ -270,7 +270,7 @@ pub async fn run(
         .stderr(Stdio::null())
         .kill_on_drop(true);
     #[cfg(windows)]
-    command.creation_flags(0x08000000);
+    command.creation_flags(crate::codex_transport::CREATE_NO_WINDOW);
     let mut child = command.spawn().context(tr!(
         "Couldn't start the configured agent",
         "Não foi possível iniciar o agente configurado"
@@ -287,7 +287,7 @@ pub async fn run(
         LinesCodec::new_with_max_length(crate::codex_transport::MAX_FRAME_BYTES),
     );
     let result=async {
-        write(&mut stdin,request(1,"initialize",json!({"protocolVersion":1,"clientInfo":{"name":"forge","version":env!("CARGO_PKG_VERSION")},"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}}))).await?;
+        write(&mut stdin,request(1,"initialize",&json!({"protocolVersion":1,"clientInfo":{"name":"forge","version":env!("CARGO_PKG_VERSION")},"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}}))).await?;
         let mut session=store.session(&work_id)?.thread;
         let loading=session.is_some();
         let mut ready=false;
@@ -316,17 +316,17 @@ pub async fn run(
                         if let Some(permission)=permissions.remove(&id) {
                             let wanted=if allow {"allow_once"}else{"reject_once"};
                             let option=permission["params"]["options"].as_array().and_then(|options|options.iter().find(|p|p["kind"]==wanted)).and_then(|p|p["optionId"].as_str());
-                            let outcome=option.map(|id|json!({"outcome":"selected","optionId":id})).unwrap_or_else(||json!({"outcome":"cancelled"}));
-                            write(&mut stdin,response(permission["id"].clone(),json!({"outcome":outcome}))).await?;
-                            protocol(&events,"forge/permissionResolved",json!({"id":id}));
+                            let outcome=option.map_or_else(||json!({"outcome":"cancelled"}),|id|json!({"outcome":"selected","optionId":id}));
+                            write(&mut stdin,response(&permission["id"],&json!({"outcome":outcome}))).await?;
+                            protocol(&events,"forge/permissionResolved",&json!({"id":id}));
                         }
                     }
                     Some(Command::Interrupt)=>{
                         if let Some(session)=&session {
                             write(&mut stdin,json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}})).await?;
                             for (id,permission) in permissions.drain() {
-                                write(&mut stdin,response(permission["id"].clone(),json!({"outcome":{"outcome":"cancelled"}}))).await?;
-                                protocol(&events,"forge/permissionResolved",json!({"id":id}));
+                                write(&mut stdin,response(&permission["id"],&json!({"outcome":{"outcome":"cancelled"}}))).await?;
+                                protocol(&events,"forge/permissionResolved",&json!({"id":id}));
                             }
                             deadline=Some(tokio::time::Instant::now()+Duration::from_secs(30));
                         }
@@ -347,9 +347,9 @@ pub async fn run(
                         sending=Some((id,text.clone(),saved.attachments.clone()));
                         agent_item=format!("acp-agent-{id}");
                         agent_text.clear();agent_images.clear();
-                        protocol(&events,"turn/started",json!({"turn":{"id":id.to_string()}}));
-                        protocol(&events,"item/completed",json!({"item":{"type":"userMessage","id":format!("acp-user-{id}"),"content":crate::attachments::input(&text,&saved.attachments)?}}));
-                        write(&mut stdin,request(id,"session/prompt",json!({"sessionId":session,"prompt":blocks}))).await?;
+                        protocol(&events,"turn/started",&json!({"turn":{"id":id.to_string()}}));
+                        protocol(&events,"item/completed",&json!({"item":{"type":"userMessage","id":format!("acp-user-{id}"),"content":crate::attachments::input(&text,&saved.attachments)?}}));
+                        write(&mut stdin,request(id,"session/prompt",&json!({"sessionId":session,"prompt":blocks}))).await?;
                     }
                 },
                 line=output.next()=>{
@@ -366,24 +366,24 @@ pub async fn run(
                         else if update["sessionUpdate"]=="agent_message_chunk" {
                             let (text,images)=content(update);
                             agent_text.push_str(&text);
-                            agent_images.extend(images);
-                            protocol(&events,"item/agentMessage/delta",json!({"itemId":agent_item,"delta":text}));
-                            if !agent_images.is_empty() {
-                                protocol(&events,"item/completed",json!({"item":{"type":"agentMessage","id":agent_item,"text":agent_text,"content":agent_images.iter().map(|url|json!({"type":"image","url":url})).collect::<Vec<_>>()}}));
+                            protocol(&events,"item/agentMessage/delta",&json!({"itemId":agent_item,"delta":text}));
+                            if !images.is_empty() {
+                                agent_images.extend(images);
+                                protocol(&events,"item/completed",&json!({"item":{"type":"agentMessage","id":agent_item,"text":agent_text,"content":agent_images.iter().map(|url|json!({"type":"image","url":url})).collect::<Vec<_>>()}}));
                             }
                         } else if matches!(update["sessionUpdate"].as_str(),Some("tool_call"|"tool_call_update")) {
                             let fields=["toolCallId","kind","status","locations"].into_iter()
                                 .filter_map(|key|update.get(key).map(|value|(key.to_owned(),value.clone()))).collect::<serde_json::Map<_,_>>();
-                            protocol(&events,"forge/toolActivity",Value::Object(fields));
+                            protocol(&events,"forge/toolActivity",&Value::Object(fields));
                         }
                         continue;
                     }
                     if frame["method"].is_string() {
                         if frame["id"].is_null() {continue;}
-                        if frame["method"]=="session/request_permission" && ready && frame["params"]["sessionId"]==session.clone().unwrap_or_default() {
+                        if frame["method"]=="session/request_permission" && ready && session.as_deref().is_some_and(|s|frame["params"]["sessionId"]==s) {
                             let id=format!("acp-permission-{}",frame["id"]);
                             ensure!(!permissions.contains_key(&id),tr!("Duplicate permission request", "Pedido de permissão duplicado"));
-                            protocol(&events,"forge/permission",json!({"id":id,"request":{"reason":frame["params"]["toolCall"]["title"].as_str().unwrap_or(tr!("The agent is asking for permission", "O agente pede autorização")),"command":frame["params"]["toolCall"]["rawInput"].to_string()}}));
+                            protocol(&events,"forge/permission",&json!({"id":id,"request":{"reason":frame["params"]["toolCall"]["title"].as_str().unwrap_or(tr!("The agent is asking for permission", "O agente pede autorização")),"command":frame["params"]["toolCall"]["rawInput"].to_string()}}));
                             permissions.insert(id,frame);
                         } else {
                             write(&mut stdin,json!({"jsonrpc":"2.0","id":frame["id"],"error":{"code":-32601,"message":"Client capability not supported"}})).await?;
@@ -399,13 +399,13 @@ pub async fn run(
                         context_supported=capabilities["promptCapabilities"]["embeddedContext"]==true;
                         let mut params=json!({"cwd":dunce::simplified(Path::new(&work.root)),"mcpServers":[{"name":"forge","command":std::env::current_exe()?,"args":["--work-server",database.to_str().context(tr!("Invalid data path", "Caminho de dados inválido"))?,&work_id],"env":[]}]});
                         if let Some(id)=&session {params["sessionId"]=json!(id);}
-                        write(&mut stdin,request(2,if loading {"session/load"}else{"session/new"},params)).await?;
+                        write(&mut stdin,request(2,if loading {"session/load"}else{"session/new"},&params)).await?;
                     } else if id==2 || (id==3 && selecting_model) {
                         ensure!(frame["error"].is_null(),tr!("The agent didn't open the conversation. Check the sign-in and the connection settings.", "O agente não abriu a conversa. Confira a autenticação e a configuração da conexão."));
                         if id==2 {
                             if !loading {session=Some(frame["result"]["sessionId"].as_str().context(tr!("The agent didn't return a conversation", "O agente não retornou uma conversa"))?.into());}
-                            store.update_session(&work_id,|s|{s.thread=session.clone();s.host=Some(selected.identity());Ok(())})?;
-                            if selected.agent==Agent::Api && let Some(change)=model_change(&frame["result"],session.as_deref().unwrap(),&selected.qualified_model())? {
+                            store.update_session(&work_id,|s|{s.thread.clone_from(&session);s.host=Some(selected.identity());Ok(())})?;
+                            if selected.agent==Agent::Api && let Some(change)=model_change(&frame["result"],session.as_deref().expect("set by session/new or load"),&selected.qualified_model())? {
                                 confirm_config=change["method"]=="session/set_config_option";
                                 selecting_model=true;write(&mut stdin,change).await?;continue;
                             }
@@ -416,11 +416,10 @@ pub async fn run(
                         ready=true;deadline=None;
                         let _=events.send(Event::Account(selected.label().into()));
                         let _=events.send(Event::Models(vec![]));
-                        let _=events.send(Event::Ready {thread:session.clone().unwrap(),messages:history.clone()});
-                    } else if sending.as_ref().is_some_and(|p|p.0==id) {
-                        let (_,text,attachments)=sending.take().unwrap();
+                        let _=events.send(Event::Ready {thread:session.clone().expect("set by session/new or load"),messages:std::mem::take(&mut history)});
+                    } else if let Some((_,text,attachments))=sending.take_if(|p|p.0==id) {
                         if !frame["error"].is_null() {
-                            protocol(&events,"turn/completed",json!({"turn":{"status":"failed"}}));
+                            protocol(&events,"turn/completed",&json!({"turn":{"status":"failed"}}));
                             let _=events.send(Event::SendFailed(tr!("The agent didn't confirm the request. Check the history before sending again.", "O agente não confirmou o pedido. Confira o histórico antes de reenviar.").into()));
                         } else {
                             store.update_session(&work_id,|s|{
@@ -430,13 +429,13 @@ pub async fn run(
                                 Ok(())
                             })?;
                             let _=events.send(Event::Sent);
-                            protocol(&events,"item/completed",json!({"item":{"type":"agentMessage","id":agent_item,"text":agent_text,"content":agent_images.iter().map(|url|json!({"type":"image","url":url})).collect::<Vec<_>>()}}));
+                            protocol(&events,"item/completed",&json!({"item":{"type":"agentMessage","id":agent_item,"text":agent_text,"content":agent_images.iter().map(|url|json!({"type":"image","url":url})).collect::<Vec<_>>()}}));
                             let status=if frame["result"]["stopReason"]=="cancelled" {"interrupted"}else{"completed"};
-                            protocol(&events,"turn/completed",json!({"turn":{"status":status}}));
+                            protocol(&events,"turn/completed",&json!({"turn":{"status":status}}));
                         }
                         for (id,permission) in permissions.drain() {
-                            write(&mut stdin,response(permission["id"].clone(),json!({"outcome":{"outcome":"cancelled"}}))).await?;
-                            protocol(&events,"forge/permissionResolved",json!({"id":id}));
+                            write(&mut stdin,response(&permission["id"],&json!({"outcome":{"outcome":"cancelled"}}))).await?;
+                            protocol(&events,"forge/permissionResolved",&json!({"id":id}));
                         }
                         deadline=None;
                     }
@@ -447,6 +446,6 @@ pub async fn run(
     }.await;
     let _ = child.kill().await;
     let _ = child.wait().await;
-    protocol(&events, "forge/disconnected", json!({}));
+    protocol(&events, "forge/disconnected", &json!({}));
     result
 }

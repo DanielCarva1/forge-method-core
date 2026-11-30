@@ -75,7 +75,7 @@ pub fn parse(params: &Value) -> Option<Questions> {
     Some(request)
 }
 
-pub fn response(request: &Questions, answers: Answers) -> Result<Value, &'static str> {
+pub fn response(request: &Questions, answers: &Answers) -> Result<Value, &'static str> {
     if answers.len() != request.questions.len()
         || answers.values().map(String::len).sum::<usize>() > 24000
     {
@@ -122,12 +122,12 @@ mod tests {
     #[test]
     fn only_complete_explicit_answers_are_protocol_responses() {
         let request = parse(&fixture()).unwrap();
-        assert!(response(&request, HashMap::new()).is_err());
-        assert!(response(&request, HashMap::from([("wrong".into(), "Light".into())])).is_err());
+        assert!(response(&request, &HashMap::new()).is_err());
+        assert!(response(&request, &HashMap::from([("wrong".into(), "Light".into())])).is_err());
         assert_eq!(
             response(
                 &request,
-                HashMap::from([("style".into(), "My own style".into())])
+                &HashMap::from([("style".into(), "My own style".into())])
             )
             .unwrap(),
             json!({"answers":{"style":{"answers":["My own style"]}}})

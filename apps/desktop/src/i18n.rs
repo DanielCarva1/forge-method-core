@@ -98,6 +98,7 @@ pub fn detect() -> Lang {
 #[cfg(windows)]
 fn os_language() -> Option<Lang> {
     // Primary language id 0x16 is Portuguese (all regions).
+    // SAFETY: no arguments or preconditions; it only reads the user's UI language.
     let id = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
     Some(if id & 0x3ff == 0x16 {
         Lang::Pt
@@ -133,7 +134,9 @@ macro_rules! tf {
 #[cfg(test)]
 pub(crate) fn pin_english() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     set(Lang::En);
     guard
 }

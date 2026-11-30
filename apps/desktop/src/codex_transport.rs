@@ -1,5 +1,6 @@
 //! One stdio connection. Requests are correlated; notifications stay off the UI API.
 use crate::tr;
+use anyhow::Context;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::Path, process::Stdio, time::Duration};
@@ -10,6 +11,7 @@ use tokio::{
 use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
 
 pub(crate) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(90);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 fn timeout_for(method: &str) -> Duration {
@@ -27,8 +29,10 @@ pub(crate) fn request_rejected() -> &'static str {
     tr!(REJECTED[0], REJECTED[1])
 }
 /// Language-independent check, so switching language mid-send cannot change logic.
-pub(crate) fn is_request_rejected(error: &str) -> bool {
-    REJECTED.contains(&error)
+pub(crate) fn is_request_rejected(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<&str>()
+        .is_some_and(|e| REJECTED.contains(e))
 }
 pub(crate) fn thread_in_use() -> &'static str {
     tr!(
@@ -101,7 +105,7 @@ impl Transport {
         root: &Path,
         tool: impl Fn(Value) -> Value + Send + 'static,
         event: impl Fn(Value) + Send + 'static,
-    ) -> Result<Self, &'static str> {
+    ) -> anyhow::Result<Self> {
         let mut command = tokio::process::Command::new(executable);
         command
             .args(["app-server", "--listen", "stdio://"])
@@ -111,18 +115,16 @@ impl Transport {
             .stderr(Stdio::null())
             .kill_on_drop(true);
         #[cfg(windows)]
-        command.creation_flags(0x08000000);
-        let mut child = command.spawn().map_err(|_| {
-            tr!(
-                "Couldn't open the installed Codex.",
-                "Não foi possível abrir o Codex instalado."
-            )
-        })?;
-        let mut stdin = child.stdin.take().ok_or(tr!(
+        command.creation_flags(CREATE_NO_WINDOW);
+        let mut child = command.spawn().context(tr!(
+            "Couldn't open the installed Codex.",
+            "Não foi possível abrir o Codex instalado."
+        ))?;
+        let mut stdin = child.stdin.take().context(tr!(
             "Codex didn't open the connection.",
             "O Codex não abriu a conexão."
         ))?;
-        let stdout = child.stdout.take().ok_or(tr!(
+        let stdout = child.stdout.take().context(tr!(
             "Codex didn't open the connection.",
             "O Codex não abriu a conexão."
         ))?;
@@ -158,10 +160,10 @@ impl Transport {
                                 let result = questions.get(&id)
                                     .filter(|(_, request)| request.thread_id == thread)
                                     .ok_or(crate::questions::stale())
-                                    .and_then(|(_, request)| crate::questions::response(request, answers));
+                                    .and_then(|(_, request)| crate::questions::response(request, &answers));
                                 match result {
                                     Ok(result) => {
-                                        let (request_id, _) = questions.remove(&id).unwrap();
+                                        let (request_id, _) = questions.remove(&id).expect("found above; no await since");
                                         let bytes = format!("{}\n", json!({"id":request_id,"result":result}));
                                         if stdin.write_all(bytes.as_bytes()).await.is_err() {
                                             let _ = reply.send(Err(tr!("The connection to Codex was closed.", "A conexão com o Codex foi encerrada.")));
@@ -189,9 +191,9 @@ impl Transport {
                             }
                             _ => break,
                         };
-                        let Ok(value) = serde_json::from_str::<Value>(&line) else { break };
+                        let Ok(mut value) = serde_json::from_str::<Value>(&line) else { break };
                         if value.get("method").is_some() {
-                            if let Some(request_id) = value.get("id") {
+                            if let Some(request_id) = value.get("id").cloned() {
                                 if matches!(value["method"].as_str(),Some("item/commandExecution/requestApproval" | "item/fileChange/requestApproval")) && permissions.len()<8 {
                                     let key=request_id.to_string();permissions.insert(key.clone(),request_id.clone());
                                     event(json!({"method":"forge/permission","params":{"id":key,"request":value["params"]}}));
@@ -200,7 +202,7 @@ impl Transport {
                                 if value["method"] == "item/tool/call" {
                                     let result = if value["params"]["arguments"]["operation"]=="deliver" && (!questions.is_empty() || !permissions.is_empty()) {
                                         json!({"success":false,"contentItems":[{"type":"inputText","text":"A user decision is still pending; do not mark this work complete yet."}]})
-                                    }else{tool(value["params"].clone())};
+                                    }else{tool(value["params"].take())};
                                     let reply = json!({"id":request_id,"result":result});
                                     if stdin.write_all(format!("{reply}\n").as_bytes()).await.is_err() { break; }
                                     continue;
@@ -237,10 +239,10 @@ impl Transport {
                                 #[cfg(debug_assertions)]
                                 eprintln!("Host rejected {method}: {error}");
                                 let _ = reply.send(Err(classify_rejection(method, error)));
-                            } else if let Some(result) = value.get("result") {
+                            } else if let Some(result) = value.get_mut("result").map(Value::take) {
                                 // Protocol initialization requires a notification, not another request.
                                 if method == "initialize" && stdin.write_all(b"{\"method\":\"initialized\",\"params\":{}}\n").await.is_err() { break; }
-                                let _ = reply.send(Ok(result.clone()));
+                                let _ = reply.send(Ok(result));
                             } else { let _ = reply.send(Err(tr!("Incompatible reply from Codex.", "Resposta incompatível do Codex."))); }
                         }
                     }
@@ -266,7 +268,7 @@ impl Transport {
         })
     }
 
-    pub async fn request(&self, method: &'static str, params: Value) -> Reply {
+    pub async fn request(&self, method: &'static str, params: Value) -> anyhow::Result<Value> {
         let (reply, response) = oneshot::channel();
         tokio::time::timeout(timeout_for(method), async {
             self.requests
@@ -282,7 +284,8 @@ impl Transport {
                 .map_err(|_| tr!("The connection to Codex was closed.", "A conexão com o Codex foi encerrada."))?
         })
         .await
-        .map_err(|_| tr!("Codex didn't confirm the request. Reconnect to check the history before sending again.", "O Codex não confirmou a solicitação. Reconecte para conferir o histórico antes de reenviar."))?
+        .unwrap_or(Err(tr!("Codex didn't confirm the request. Reconnect to check the history before sending again.", "O Codex não confirmou a solicitação. Reconecte para conferir o histórico antes de reenviar.")))
+        .map_err(anyhow::Error::msg)
     }
 
     pub async fn answer(
@@ -290,7 +293,7 @@ impl Transport {
         id: String,
         thread: String,
         answers: crate::questions::Answers,
-    ) -> Reply {
+    ) -> anyhow::Result<Value> {
         let (reply, response) = oneshot::channel();
         tokio::time::timeout(REQUEST_TIMEOUT, async {
             self.requests
@@ -315,29 +318,28 @@ impl Transport {
             })?
         })
         .await
-        .map_err(|_| {
-            tr!(
-                "The send wasn't confirmed. Check the conversation before trying again.",
-                "O envio não foi confirmado. Confira a conversa antes de tentar novamente."
-            )
-        })?
+        .unwrap_or(Err(tr!(
+            "The send wasn't confirmed. Check the conversation before trying again.",
+            "O envio não foi confirmado. Confira a conversa antes de tentar novamente."
+        )))
+        .map_err(anyhow::Error::msg)
     }
 
-    pub async fn permission(&self, id: String, allow: bool) -> Reply {
+    pub async fn permission(&self, id: String, allow: bool) -> anyhow::Result<Value> {
         let (reply, response) = oneshot::channel();
+        let closed = tr!("Connection closed", "Conexão encerrada");
         self.requests
             .send(Outgoing::Permission { id, allow, reply })
             .await
-            .map_err(|_| tr!("Connection closed", "Conexão encerrada"))?;
+            .map_err(|_| anyhow::Error::msg(closed))?;
         tokio::time::timeout(REQUEST_TIMEOUT, response)
             .await
-            .map_err(|_| {
-                tr!(
-                    "The reply wasn't confirmed",
-                    "A resposta não foi confirmada"
-                )
-            })?
-            .map_err(|_| tr!("Connection closed", "Conexão encerrada"))?
+            .context(tr!(
+                "The reply wasn't confirmed",
+                "A resposta não foi confirmada"
+            ))?
+            .map_err(|_| anyhow::Error::msg(closed))?
+            .map_err(anyhow::Error::msg)
     }
 }
 

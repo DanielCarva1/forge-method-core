@@ -109,7 +109,7 @@ impl Render for Conversation {
             .gap_5()
             .px_2()
             .py_2()
-            .when(has_notices, |area| area.py_0());
+            .when(has_notices, gpui_kit::Styled::py_0);
         if self.messages.is_empty() {
             conversation = conversation.justify_center().child(
                 div()
@@ -222,7 +222,7 @@ impl Render for Conversation {
                     .child(Button::new("setup-login").primary().label(tr!("Connect account", "Conectar conta"))
                         .on_click(self.owner.listener(|this, _, window, cx| {
                             if this.work.is_none() { this.create(None, window, cx); }
-                            if this.task.as_ref().is_none_or(|task| task.is_finished()) {
+                            if this.task.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
                                 this.disconnect(); this.connect(cx);
                             }
                             this.command(Command::Login);
@@ -1059,7 +1059,7 @@ impl Conversation {
                                             {
                                                 return;
                                             }
-                                            this.model = model.clone();
+                                            this.model.clone_from(&model);
                                             this.publish(cx);
                                             cx.notify();
                                         });
@@ -1133,22 +1133,19 @@ impl Conversation {
                             .justify_center()
                             .bg(cx.theme().primary.opacity(0.18))
                             .text_color(cx.theme().foreground)
-                            .child(if message.role == "user" {
+                            .child(if message.role == Role::User {
                                 tr!("Y", "V")
                             } else {
                                 "F"
                             }),
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(muted)
-                            .child(if message.role == "user" {
-                                tr!("You", "Você")
-                            } else {
-                                "FORGE"
-                            }),
-                    ),
+                    .child(div().text_sm().text_color(muted).child(
+                        if message.role == Role::User {
+                            tr!("You", "Você")
+                        } else {
+                            "FORGE"
+                        },
+                    )),
             )
             .child(
                 TextView::markdown(

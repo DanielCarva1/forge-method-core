@@ -128,6 +128,41 @@ it does not provide DOM locators for GPUI's native panels. Current preview check
 already inspect the real embedded browser from Rust, so no Node test stack or
 remote-debugging port is needed for these scenarios.
 
+## Product measurements
+
+Measurements exist to show whether a change makes the product faster, lighter or
+simpler, and what it costs. They are opt-in and excluded from CI:
+
+```powershell
+./scripts/measure-desktop.ps1
+./scripts/test-desktop.ps1 -Area Performance
+```
+
+`measure-desktop.ps1` uses the release binary (`-Build` refreshes it) with
+throwaway profiles and no agent connection. It reports:
+
+- product and test Rust lines;
+- `unsafe` sites, and `unwrap`/`expect` calls outside test code. Workspace Clippy
+  lints deny `unsafe` without a `// SAFETY:` comment and warn on `unwrap` outside tests;
+- the packages Windows actually compiles, and the ones present in two versions;
+- executable size;
+- median time from process start to a native window handle (not first paint);
+- app memory after a settle delay, and any WebView2 processes.
+
+It writes `forge-measure/latest.json` in the target directory.
+
+`Performance` runs a native hidden-window check in the unoptimized test binary:
+
+- draws a 2,000-message history at the top, middle and tail;
+- keeps typing while a 64 MiB reference imports;
+- copies the timings into `forge-ui-checks/performance.json`.
+
+Draw times are CPU dispatch, not GPU presentation.
+
+Compare against the previous report before and after a change. Concurrent
+builds skew timings, so rerun on a quiet machine before trusting a difference.
+Line count is a warning signal, not a target: growth needs a reason.
+
 ## Maintenance and delivery
 
 Keep only current documentation, assets and useful tests in working folders.

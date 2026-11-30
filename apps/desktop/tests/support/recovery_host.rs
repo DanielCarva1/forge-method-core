@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::needless_pass_by_value)] // Disposable protocol fixture.
 //! Disposable app-server peer for recovery E2E. Never used by the installed app.
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};

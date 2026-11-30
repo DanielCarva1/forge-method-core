@@ -1,32 +1,35 @@
 //! Read projection only: Codex remains the owner of persisted conversations.
 use crate::tr;
+use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::Value;
 use std::path::Path;
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    User,
+    Agent,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Message {
     pub id: String,
-    pub role: &'static str,
+    pub role: Role,
     pub text: String,
     pub incomplete: bool,
     pub images: Vec<String>,
 }
 
-pub fn validate(
-    thread: &Value,
-    root: &str,
-    expected: Option<&str>,
-) -> Result<String, &'static str> {
+pub fn validate(thread: &Value, root: &str, expected: Option<&str>) -> Result<String> {
     let id = thread["id"]
         .as_str()
         .filter(|id| !id.is_empty())
-        .ok_or(tr!(
+        .context(tr!(
             "Codex didn't report the conversation.",
             "O Codex não informou a conversa."
         ))?;
     if expected.is_some_and(|expected| expected != id) {
-        return Err(tr!(
+        bail!(tr!(
             "Codex returned a different conversation. Nothing was resumed.",
             "O Codex retornou outra conversa. Nada foi retomado."
         ));
@@ -36,7 +39,7 @@ pub fn validate(
         .and_then(|p| Path::new(p).canonicalize().ok());
     let requested = Path::new(root).canonicalize().ok();
     if requested.is_none() || returned != requested {
-        return Err(tr!(
+        bail!(tr!(
             "This conversation belongs to another folder, or the folder isn't available.",
             "Esta conversa pertence a outra pasta ou a pasta não está disponível."
         ));
@@ -44,20 +47,18 @@ pub fn validate(
     Ok(id.to_owned())
 }
 
-pub fn messages_from_turns(turns: &[Value]) -> Result<Vec<Message>, &'static str> {
+pub fn messages_from_turns(turns: &[Value]) -> Result<Vec<Message>> {
     let mut messages = Vec::new();
     for turn in turns {
         match turn.get("itemsView") {
             None => {}
             Some(Value::String(view)) if view == "full" => {}
-            _ => {
-                return Err(tr!(
-                    "The history received is incomplete.",
-                    "O histórico recebido está incompleto."
-                ));
-            }
+            _ => bail!(tr!(
+                "The history received is incomplete.",
+                "O histórico recebido está incompleto."
+            )),
         }
-        for item in turn["items"].as_array().ok_or(tr!(
+        for item in turn["items"].as_array().context(tr!(
             "The history received is incomplete.",
             "O histórico recebido está incompleto."
         ))? {
@@ -77,7 +78,7 @@ pub fn messages_from_turns(turns: &[Value]) -> Result<Vec<Message>, &'static str
                 }),
                 _ => continue, // Tool traces are not conversation bubbles.
             }
-            .ok_or(tr!(
+            .context(tr!(
                 "The history received is incomplete.",
                 "O histórico recebido está incompleto."
             ))?;
@@ -85,15 +86,15 @@ pub fn messages_from_turns(turns: &[Value]) -> Result<Vec<Message>, &'static str
                 incomplete: item["type"] == "agentMessage" && turn["status"] != "completed",
                 id: item["id"]
                     .as_str()
-                    .ok_or(tr!(
+                    .context(tr!(
                         "The history received is incomplete.",
                         "O histórico recebido está incompleto."
                     ))?
                     .into(),
                 role: if item["type"] == "userMessage" {
-                    "user"
+                    Role::User
                 } else {
-                    "agent"
+                    Role::Agent
                 },
                 text,
                 images: crate::attachments::message_images(item),
@@ -117,7 +118,7 @@ mod tests {
         ]}]).as_array().unwrap())
         .unwrap();
         assert_eq!(result.len(), 2);
-        assert_eq!(result[0].role, "user");
+        assert_eq!(result[0].role, Role::User);
         assert_eq!(result[1].text, "Partial reply");
         assert!(result[1].incomplete);
         assert!(messages_from_turns(&[json!({})]).is_err());

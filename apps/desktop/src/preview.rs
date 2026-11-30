@@ -2,6 +2,7 @@ use super::*;
 use forge_desktop::artifacts::{self, Target};
 use gpui_wry::WebView;
 use notify::Watcher;
+use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -11,7 +12,7 @@ pub(super) enum Content {
     Empty,
     Loading,
     Image(Arc<Image>),
-    Text(String),
+    Text(SharedString),
     Web,
     External,
     Error(String),
@@ -76,27 +77,18 @@ impl Preview {
                     )
                 {
                     for path in event.paths {
-                        let Ok(relative) = path.strip_prefix(&observed_root) else {
-                            continue;
-                        };
-                        if relative.components().any(|c| {
-                            c.as_os_str().to_str().is_some_and(|s| {
-                                s.starts_with('.') || matches!(s, "node_modules" | "target")
-                            })
-                        }) {
+                        if !visible(&observed_root, &path) {
                             continue;
                         }
-                        if visible_change(&path) {
-                            *changes.lock().unwrap() =
-                                Some(activity::display_path(&observed_root, &path));
-                        }
-                        if path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                            matches!(
-                                e.to_ascii_lowercase().as_str(),
-                                "html" | "htm" | "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
-                            )
-                        }) {
-                            *discovered.lock().unwrap() = Some(path);
+                        *changes.lock().unwrap_or_else(PoisonError::into_inner) =
+                            Some(activity::display_path(&observed_root, &path));
+                        let name = path.to_string_lossy();
+                        if forge_desktop::attachments::is_image(&name)
+                            || [".html", ".htm"]
+                                .iter()
+                                .any(|e| name.to_ascii_lowercase().ends_with(e))
+                        {
+                            *discovered.lock().unwrap_or_else(PoisonError::into_inner) = Some(path);
                         }
                     }
                 }
@@ -112,7 +104,7 @@ impl Preview {
     pub fn text(title: String, content: String) -> Self {
         Self {
             title,
-            content: Content::Text(content),
+            content: Content::Text(content.into()),
             ..Self::default()
         }
     }
@@ -132,6 +124,16 @@ impl Preview {
             Target::Image(p) | Target::Text(p) => Some(p.clone()),
             _ => None,
         };
+        let relevant = move |p: &PathBuf| {
+            !dunce::simplified(p).starts_with(dunce::simplified(&browser_cache))
+                && filter.as_ref().is_none_or(|f| f == p)
+                && !p.components().any(|c| {
+                    matches!(
+                        c.as_os_str().to_str(),
+                        Some(".git" | "node_modules" | "target")
+                    )
+                })
+        };
         if let Ok(mut watcher) =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
                 if let Ok(event) = event
@@ -141,30 +143,15 @@ impl Preview {
                             | notify::EventKind::Modify(_)
                             | notify::EventKind::Remove(_)
                     )
-                    && event.paths.iter().any(|p| {
-                        !dunce::simplified(p).starts_with(dunce::simplified(&browser_cache))
-                            && filter.as_ref().is_none_or(|f| f == p)
-                            && !p.components().any(|c| {
-                                matches!(
-                                    c.as_os_str().to_str(),
-                                    Some(".git" | "node_modules" | "target")
-                                )
-                            })
-                    })
+                    && event.paths.iter().any(&relevant)
                 {
                     changed.store(true, Ordering::Relaxed);
-                    if let Some(path) = event.paths.iter().find(|p| {
-                        p.starts_with(&observed_root)
-                            && visible_change(p)
-                            && !dunce::simplified(p).starts_with(dunce::simplified(&browser_cache))
-                            && filter.as_ref().is_none_or(|f| f == *p)
-                            && !p.components().any(|c| {
-                                c.as_os_str().to_str().is_some_and(|s| {
-                                    s.starts_with('.') || matches!(s, "node_modules" | "target")
-                                })
-                            })
-                    }) {
-                        *changes.lock().unwrap() =
+                    if let Some(path) = event
+                        .paths
+                        .iter()
+                        .find(|p| relevant(p) && visible(&observed_root, p))
+                    {
+                        *changes.lock().unwrap_or_else(PoisonError::into_inner) =
                             Some(activity::display_path(&observed_root, path));
                     }
                 }
@@ -219,6 +206,7 @@ impl panes::ResultPane {
         // The task belongs to this window's Forge entity and is cancelled with the preview.
         // Await WebView2 outside a GPUI update: its synchronous builder pumps messages
         // while GPUI is already borrowed by render, causing reentrant entity updates.
+        // SAFETY: the HWND belongs to this window, which owns this task and cancels it on close.
         let parent = unsafe { raw_window_handle::WindowHandle::borrow_raw(parent) };
         let mut context = wry::WebContext::new(Some(data.join("PreviewBrowser")));
         let result = wry::WebViewBuilder::new_with_web_context(&mut context)
@@ -268,7 +256,7 @@ impl panes::ResultPane {
                                 .header("Cache-Control", "no-store")
                                 .header("X-Content-Type-Options", "nosniff")
                                 .body(bytes)
-                                .unwrap(),
+                                .expect("fixed headers and a mime_guess type are valid"),
                         );
                     });
                 },
@@ -311,31 +299,35 @@ pub(super) fn clip_browser(
     let y = f32::from(bounds.origin.y);
     let w = f32::from(bounds.size.width);
     let h = f32::from(bounds.size.height);
-    // The controller's parent is Wry's owned child, never the GPUI root HWND.
+    #[allow(clippy::cast_possible_truncation)] // `as` saturates; pixels fit in i32.
+    let px = |v: f32| v as i32;
+    let shape = |([cx, cy, cw, ch], radius): ([f32; 4], f32)| {
+        let (l, t) = (
+            px(((cx - x) * scale).floor()),
+            px(((cy - y) * scale).floor()),
+        );
+        let (r, b) = (
+            px(((cx + cw - x) * scale).ceil()),
+            px(((cy + ch - y) * scale).ceil()),
+        );
+        let d = px((2. * radius * scale).ceil());
+        // SAFETY: GDI region constructors take plain integers; callers delete or hand off the result.
+        unsafe {
+            if radius > 0. {
+                CreateRoundRectRgn(l, t, r, b, d, d)
+            } else {
+                CreateRectRgn(l, t, r, b)
+            }
+        }
+    };
+    // SAFETY: the controller is live for `browser`; its parent is Wry's owned child, never the
+    // GPUI root HWND. SetWindowRgn takes ownership of `region` on success; others are deleted here.
     unsafe {
         let mut child = HWND::default();
-        if browser.controller().ParentWindow(&mut child).is_err() || child.0.is_null() {
+        if browser.controller().ParentWindow(&raw mut child).is_err() || child.0.is_null() {
             return;
         }
-        let region = CreateRectRgn(0, 0, (w * scale).ceil() as i32, (h * scale).ceil() as i32);
-        let shape = |([cx, cy, cw, ch], radius): ([f32; 4], f32)| {
-            let left = ((cx - x) * scale).floor() as i32;
-            let top = ((cy - y) * scale).floor() as i32;
-            let right = ((cx + cw - x) * scale).ceil() as i32;
-            let bottom = ((cy + ch - y) * scale).ceil() as i32;
-            if radius > 0. {
-                CreateRoundRectRgn(
-                    left,
-                    top,
-                    right,
-                    bottom,
-                    (2. * radius * scale).ceil() as i32,
-                    (2. * radius * scale).ceil() as i32,
-                )
-            } else {
-                CreateRectRgn(left, top, right, bottom)
-            }
-        };
+        let region = CreateRectRgn(0, 0, px((w * scale).ceil()), px((h * scale).ceil()));
         let outline = shape(frame);
         CombineRgn(Some(region), Some(region), Some(outline), RGN_AND);
         let _ = DeleteObject(outline.into());
@@ -410,7 +402,7 @@ impl panes::ResultPane {
                     })?;
                     Content::Image(Arc::new(Image::from_bytes(format, bytes)))
                 }
-                Target::Text(path) => Content::Text(artifacts::read_text(path)?),
+                Target::Text(path) => Content::Text(artifacts::read_text(path)?.into()),
                 Target::Web { .. } => Content::Web,
                 Target::External(_) => Content::External,
             };
@@ -455,7 +447,12 @@ impl panes::ResultPane {
     }
 
     pub(super) fn follow_preview(&mut self, cx: &mut Context<Self>) {
-        let change = self.preview.changes.lock().unwrap().take();
+        let change = self
+            .preview
+            .changes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         if let Some(change) = change {
             self.preview.last_change = Some(change);
             cx.notify();
@@ -466,7 +463,12 @@ impl panes::ResultPane {
             {
                 self.preview.watch_creation(Path::new(&work.root));
             }
-            let discovered = self.preview.discovered.lock().unwrap().take();
+            let discovered = self
+                .preview
+                .discovered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
             if let Some(path) = discovered
                 && path.is_file()
             {
@@ -478,14 +480,18 @@ impl panes::ResultPane {
             self.preview.shown_loading = loading;
             cx.notify();
         }
+        let seen = self
+            .preview_delivery
+            .as_ref()
+            .map(|(id, r)| (id.as_str(), *r));
         let delivery = self.work.as_ref().and_then(|w| {
-            w.delivery
+            let d = w
+                .delivery
                 .as_ref()
-                .map(|d| ((w.id.clone(), w.revision), d.artifacts.clone()))
+                .filter(|_| seen != Some((w.id.as_str(), w.revision)))?;
+            Some(((w.id.clone(), w.revision), d.artifacts.clone()))
         });
-        if let Some((key, artifacts)) = delivery
-            && self.preview_delivery.as_ref() != Some(&key)
-        {
+        if let Some((key, artifacts)) = delivery {
             self.preview_delivery = Some(key);
             if let Some(first) = artifacts.first()
                 && self
@@ -505,8 +511,14 @@ impl panes::ResultPane {
     }
 }
 
-fn visible_change(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+/// A supported file inside `root`, outside hidden, dependency and build folders.
+fn visible(root: &Path, path: &Path) -> bool {
+    let hidden = |s: &str| s.starts_with('.') || matches!(s, "node_modules" | "target");
+    path.strip_prefix(root).is_ok_and(|relative| {
+        !relative
+            .components()
+            .any(|c| c.as_os_str().to_str().is_some_and(hidden))
+    }) && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         matches!(
             e.to_ascii_lowercase().as_str(),
             "html"

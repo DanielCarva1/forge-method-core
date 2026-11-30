@@ -15,6 +15,17 @@ serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 tokio = { version = "1", features = ["rt-multi-thread", "process", "io-util", "time", "sync", "macros"] }
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "warn"
+needless_pass_by_value = "warn"
+map_unwrap_or = "warn"
+cast_possible_truncation = "warn"
+borrow_as_ptr = "warn"
+
 [profile.dev]
 debug = 0
 

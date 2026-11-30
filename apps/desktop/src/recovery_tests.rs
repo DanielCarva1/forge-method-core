@@ -81,7 +81,7 @@ fn connection_loss_and_interrupted_send_do_not_replay() -> Result<()> {
                     }))?)?;
                     let store = Arc::new(Store::open(&data.join("state.db"))?);
                     let created = store.create(&project, "Preserve existing work")?;
-                    store.tool(&created.id,json!({"operation":"deliver","revision":0,"objective":"Preserve existing work","done_when":["Existing file retained"],"delivery":{"summary":"Previous completed work","artifacts":["keep.txt"]}}))?;
+                    store.tool(&created.id,&json!({"operation":"deliver","revision":0,"objective":"Preserve existing work","done_when":["Existing file retained"],"delivery":{"summary":"Previous completed work","artifacts":["keep.txt"]}}))?;
                     let work = store.read(&created.id)?;
                     std::fs::write(data.join("preferences.json"), serde_json::to_vec(&json!({"host_executable":executable,"style":"obsidiana"}))?)?;
                     store.update_session(&work.id, |s| { s.draft = REQUEST.into(); s.attachments = vec![image.to_string_lossy().into_owned()]; s.thread = Some("recovery-thread".into()); Ok(()) })?;
@@ -129,13 +129,13 @@ fn connection_loss_and_interrupted_send_do_not_replay() -> Result<()> {
                         let task=view.update(cx,|app,_| {let task=app.task.take();app.disconnect();task});
                         if let Some(task)=task {task.await?;}
                         if scenario=="history_drop" {
-                            view.update(cx,|app,cx|app.connect(cx));
+                            view.update(cx,super::Forge::connect);
                             until(cx,"failed history read",|cx|Ok(view.read_with(cx,|app,_|app.error.is_some()))).await?;
                             ensure!(store.session(&work.id)?.pending.is_some(),"Failed history read discarded uncertain send");
                             let task=view.update(cx,|app,_|{let task=app.task.take();app.disconnect();task});
                             if let Some(task)=task {task.await?;}
                         }
-                        view.update(cx,|app,cx|app.connect(cx));
+                        view.update(cx,super::Forge::connect);
                         until(cx,"reconnected",|cx|view.read_with(cx,|app,_|{if let Some(e)=&app.error{return Err(anyhow!(e.clone()));}Ok(app.ready)})).await?;
                         let accepted = !matches!(scenario,"before_accept"|"interrupt_before_start"|"rejected"|"cancel_connect");
                         until(cx,"reconciled send marker",|_|Ok(store.session(&work.id)?.pending.is_none())).await?;
@@ -152,8 +152,8 @@ fn connection_loss_and_interrupted_send_do_not_replay() -> Result<()> {
                         ensure!(store.read(&work.id)?==work,"Recovery modified the work record");
                         if accepted {
                             ensure!(std::fs::read_to_string(project.join("partial.txt"))?=="effects=1","Partial artifact lost or effect repeated");
-                            ensure!(view.read_with(cx,|app,_|app.messages.iter().filter(|m|m.role=="user").count())==2,"Accepted input missing or duplicated in history");
-                            ensure!(view.read_with(cx,|app,_|app.messages.iter().any(|m|m.role=="user" && !m.images.is_empty()) && app.messages.iter().any(|m|m.role=="agent" && m.text=="Partial work preserved")),"Reconnect lost the image or partial answer");
+                            ensure!(view.read_with(cx,|app,_|app.messages.iter().filter(|m|m.role==Role::User).count())==2,"Accepted input missing or duplicated in history");
+                            ensure!(view.read_with(cx,|app,_|app.messages.iter().any(|m|m.role==Role::User && !m.images.is_empty()) && app.messages.iter().any(|m|m.role==Role::Agent && m.text=="Partial work preserved")),"Reconnect lost the image or partial answer");
                         } else if scenario!="cancel_connect" {
                             handle.update(cx,|_,window,cx|view.update(cx,|app,cx|app.send(window,cx)))?;
                             until(cx,"explicit retry completes",|cx|Ok(peer(&project)?["accepted"]==1 && store.session(&work.id)?.pending.is_none() && view.read_with(cx,|app,_|!app.busy))).await?;

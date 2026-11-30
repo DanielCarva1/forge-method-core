@@ -19,7 +19,7 @@ mod workspace;
 use anyhow::Result;
 use forge_core::{Store, Work};
 use forge_desktop::{
-    history::Message,
+    history::{Message, Role},
     host::{self, Command, Event},
     questions,
 };
@@ -46,7 +46,7 @@ struct Forge {
     works: Vec<Work>,
     work: Option<Work>,
     input: Entity<TextareaState>,
-    messages: Vec<Message>,
+    messages: Vec<Arc<Message>>,
     rx: Option<mpsc::Receiver<Event>>,
     commands: Option<tokio::sync::mpsc::UnboundedSender<Command>>,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -98,9 +98,7 @@ impl Forge {
         });
         let owner = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
-            owner
-                .update(cx, |this, cx| this.request_close(cx))
-                .unwrap_or(true)
+            owner.update(cx, Forge::request_close).unwrap_or(true)
         });
         let subscription = cx.subscribe_in(&input, window, |this, input, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
@@ -218,7 +216,7 @@ impl Forge {
             _input_subscription: subscription,
         };
         app.panes = Some(panes::Panes::new(&app, cx));
-        cx.observe_self(|this, cx| this.publish(cx)).detach();
+        cx.observe_self(Forge::publish).detach();
         cx.observe(&app.result(), |this, result, cx| {
             let preview = &result.read(cx).preview;
             let chrome = (
@@ -401,22 +399,17 @@ impl Forge {
         if self.clear_draft || (self.busy && !self.reply_requested) {
             return;
         }
-        if self
+        let session = self
             .work
             .as_ref()
-            .and_then(|w| self.store.session(&w.id).ok())
-            .is_some_and(|s| s.pending.is_some())
-        {
+            .and_then(|w| self.store.session(&w.id).ok());
+        if session.as_ref().is_some_and(|s| s.pending.is_some()) {
             self.error = Some(tr!("The previous send wasn't confirmed. Reconnect to check the history before sending again.", "O envio anterior não foi confirmado. Reconecte para conferir o histórico antes de reenviar.").into());
             cx.notify();
             return;
         }
         let mut text = self.input.read(cx).value().to_string();
-        let has_attachments = self
-            .work
-            .as_ref()
-            .and_then(|w| self.store.session(&w.id).ok())
-            .is_some_and(|s| !s.attachments.is_empty());
+        let has_attachments = session.is_some_and(|s| !s.attachments.is_empty());
         if (text.trim().is_empty() && !has_attachments)
             || self.attachments_loading()
             || !self.question.is_empty()
@@ -528,7 +521,7 @@ impl Forge {
                     // its UI event arrived. Reconnect restores the durable composer.
                     self.clear_draft = true;
                     self.scroll.reset(messages.len());
-                    self.messages = messages;
+                    self.messages = messages.into_iter().map(Arc::new).collect();
                     self.ready = true;
                     self.status = tr!("Agent connected", "Agente conectado").into();
                     self.error = None;
@@ -566,7 +559,7 @@ impl Forge {
                     )
                     .into();
                 }
-                Event::Protocol(event) => self.protocol_event(event),
+                Event::Protocol(event) => self.protocol_event(&event),
             }
         }
         changed
@@ -670,6 +663,7 @@ fn configure_native_renderer() {
     // GPUI's DirectComposition target sits above child HWNDs and hides WebView2.
     // Its HWND swap-chain renderer keeps the native artifact preview visible.
     #[cfg(windows)]
+    // SAFETY: called first in `main`, before any thread exists that could read the environment.
     unsafe {
         std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1");
     }
@@ -681,30 +675,30 @@ fn startup_error(error: &anyhow::Error) {
         "Não foi possível abrir o Forge.\n\nSe ele já estiver aberto, feche a outra janela e tente novamente. Confira se há espaço em disco e acesso à pasta de dados. Não apague seus projetos para resolver este erro.\n\nDetalhes: {error:#}"
     );
     #[cfg(windows)]
-    unsafe {
+    {
         use windows::{
             Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW},
-            core::PCWSTR,
+            core::{HSTRING, w},
         };
-        let message: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
-        let title: Vec<u16> = "Forge".encode_utf16().chain(Some(0)).collect();
-        MessageBoxW(
-            None,
-            PCWSTR(message.as_ptr()),
-            PCWSTR(title.as_ptr()),
-            MB_OK | MB_ICONERROR,
-        );
+        // SAFETY: both strings are NUL-terminated and live for the duration of the call.
+        unsafe {
+            MessageBoxW(
+                None,
+                &HSTRING::from(message),
+                w!("Forge"),
+                MB_OK | MB_ICONERROR,
+            )
+        };
     }
     #[cfg(not(windows))]
     eprintln!("{message}");
 }
 
 fn run() -> Result<()> {
-    let data = std::env::var_os("FORGE_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("ForgeNative")
-        });
+    let data = std::env::var_os("FORGE_DATA_DIR").map_or_else(
+        || PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("ForgeNative"),
+        PathBuf::from,
+    );
     let store = Arc::new(Store::open(&data.join("forge.sqlite3"))?);
     if store.list()?.is_empty() {
         let root = data.join("Projects").join(uuid::Uuid::new_v4().to_string());

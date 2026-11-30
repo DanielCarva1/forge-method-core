@@ -1,7 +1,10 @@
 //! Explicit opt-in: uses the signed-in host and creates only a disposable project.
 use anyhow::{Result, anyhow, ensure};
 use forge_core::{Status, Store};
-use forge_desktop::host::{self, Command, Event};
+use forge_desktop::{
+    history::Role,
+    host::{self, Command, Event},
+};
 use std::{
     sync::{Arc, mpsc},
     time::{Duration, Instant},
@@ -215,8 +218,8 @@ fn creates_delivers_and_resumes_without_legacy_engine() -> Result<()> {
             Event::Ready { thread, messages } => {
                 ensure!(Some(thread) == original, "Resumed another conversation");
                 ensure!(
-                    messages.iter().any(|m| m.role == "user")
-                        && messages.iter().any(|m| m.role == "agent"),
+                    messages.iter().any(|m| m.role == Role::User)
+                        && messages.iter().any(|m| m.role == Role::Agent),
                     "History missing"
                 );
                 break;
@@ -281,7 +284,7 @@ fn sees_image_and_preserves_it_in_resumed_conversation() -> Result<()> {
                         ensure!(
                             messages
                                 .iter()
-                                .any(|m| m.role == "user" && !m.images.is_empty()),
+                                .any(|m| m.role == Role::User && !m.images.is_empty()),
                             "Image missing in resumed history"
                         );
                         std::fs::write(

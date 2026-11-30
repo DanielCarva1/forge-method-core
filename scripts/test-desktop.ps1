@@ -1,7 +1,7 @@
 #requires -Version 7.0
 [CmdletBinding()]
 param(
-    [ValidateSet('Independent', 'Layout', 'Conversation', 'Models', 'Activity', 'Connection', 'Providers', 'Preview', 'Journey', 'LiveJourney', 'Recovery')]
+    [ValidateSet('Independent', 'Layout', 'Conversation', 'Models', 'Activity', 'Connection', 'Providers', 'Preview', 'Journey', 'LiveJourney', 'Recovery', 'Performance')]
     [string[]]$Area = @('Independent', 'Layout', 'Conversation', 'Models', 'Activity', 'Connection', 'Providers', 'Preview', 'Journey', 'Recovery'),
     [ValidateRange(10, 600)][int]$TimeoutSeconds = 120,
     [switch]$Online
@@ -21,6 +21,7 @@ $checks = [ordered]@{
     Journey = 'journey_tests::creation_revision_image_and_preview'
     LiveJourney = 'journey_tests::creation_revision_image_and_preview_live'
     Recovery = 'recovery_tests::connection_loss_and_interrupted_send_do_not_replay'
+    Performance = 'ui_tests::native_history_and_import_keep_input_responsive'
 }
 $selected = @($Area | Select-Object -Unique)
 if (-not $IsWindows) { throw 'The desktop automation runner currently requires Windows.' }
@@ -118,13 +119,24 @@ try {
     foreach ($name in $selected) {
         Write-Host "Testing $name..."
         $arguments = @($checks[$name], '--exact', '--nocapture', '--test-threads=1', '--color=never')
-        if ($name -in @('Preview', 'Journey', 'LiveJourney', 'Recovery', 'Providers')) { $arguments += '--ignored' }
+        if ($name -in @('Preview', 'Journey', 'LiveJourney', 'Recovery', 'Providers', 'Performance')) { $arguments += '--ignored' }
         $savedLive = [Environment]::GetEnvironmentVariable('FORGE_LIVE_JOURNEY', 'Process')
+        $savedPerf = [Environment]::GetEnvironmentVariable('FORGE_PERF_DIR', 'Process')
         try {
             [Environment]::SetEnvironmentVariable('FORGE_LIVE_JOURNEY', $(if ($name -eq 'LiveJourney') { '1' } else { $null }), 'Process')
+            [Environment]::SetEnvironmentVariable('FORGE_PERF_DIR', $(if ($name -eq 'Performance') { Join-Path $scratch 'performance' } else { $null }), 'Process')
             $limit = if ($name -eq 'LiveJourney' -and -not $PSBoundParameters.ContainsKey('TimeoutSeconds')) { 600 } else { $TimeoutSeconds }
             $run = Invoke-CheckedProcess $binary $arguments $limit
-        } finally { [Environment]::SetEnvironmentVariable('FORGE_LIVE_JOURNEY', $savedLive, 'Process') }
+        } finally {
+            [Environment]::SetEnvironmentVariable('FORGE_LIVE_JOURNEY', $savedLive, 'Process')
+            [Environment]::SetEnvironmentVariable('FORGE_PERF_DIR', $savedPerf, 'Process')
+        }
+        $metricsFile = Join-Path $scratch 'performance/metrics.json'
+        if ($name -eq 'Performance' -and (Test-Path -LiteralPath $metricsFile)) {
+            $report.performance = Get-Content -LiteralPath $metricsFile -Raw | ConvertFrom-Json
+            # Kept apart from latest.json so the next run of another area does not erase the baseline.
+            Copy-Item -LiteralPath $metricsFile -Destination (Join-Path $output 'performance.json') -Force
+        }
         $passed = $run.exitCode -eq 0 -and -not $run.timedOut -and
             $run.stdout -match 'test result: ok\. 1 passed; 0 failed; 0 ignored;'
         $report.checks += [ordered]@{

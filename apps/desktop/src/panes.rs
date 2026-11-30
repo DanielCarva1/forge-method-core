@@ -33,7 +33,7 @@ pub(super) struct CreationEntry {
 #[derive(Clone, PartialEq)]
 pub(super) struct ConversationModel {
     pub work: Option<ConversationWork>,
-    pub messages: Vec<Message>,
+    pub messages: Vec<Arc<Message>>,
     pub ready: bool,
     pub busy: bool,
     pub connected: bool,
@@ -133,7 +133,7 @@ impl ResultPane {
                 cx.background_executor()
                     .timer(Duration::from_millis(60))
                     .await;
-                if view.update(cx, |this, cx| this.follow_preview(cx)).is_err() {
+                if view.update(cx, ResultPane::follow_preview).is_err() {
                     break;
                 }
             }
@@ -286,7 +286,7 @@ impl Forge {
         }
     }
     pub fn result(&self) -> Entity<ResultPane> {
-        self.panes.as_ref().unwrap().result.clone()
+        self.panes.as_ref().expect("built in new").result.clone()
     }
 
     pub(super) fn publish(&mut self, cx: &mut Context<Self>) {
@@ -315,16 +315,10 @@ impl Forge {
             }
         });
         panes.result.update(cx, |view, cx| {
-            let selection = |work: &Option<Work>| {
-                work.as_ref().map(|w| {
-                    (
-                        w.id.clone(),
-                        w.root.clone(),
-                        w.delivery.as_ref().map(|d| d.artifacts.clone()),
-                    )
-                })
-            };
-            let changed = selection(&view.work) != selection(&self.work)
+            fn selection(w: Option<&Work>) -> Option<(&str, &str, Option<&Vec<String>>)> {
+                w.map(|w| (&*w.id, &*w.root, w.delivery.as_ref().map(|d| &d.artifacts)))
+            }
+            let changed = selection(view.work.as_ref()) != selection(self.work.as_ref())
                 || view.appearance != self.appearance
                 || view.activity != self.activity
                 || view.activity_waiting
@@ -336,7 +330,7 @@ impl Forge {
                 view.preview_delivery = None;
                 view.activity_expanded = false;
             }
-            view.work = self.work.clone();
+            view.work.clone_from(&self.work);
             view.appearance = self.appearance.clone();
             view.activity = self.activity.clone();
             view.activity_waiting =
@@ -366,17 +360,23 @@ impl Forge {
         self.show_pane(1, cx);
     }
     pub fn reload_preview(&mut self, cx: &mut Context<Self>) {
-        self.result().update(cx, |view, cx| view.reload_preview(cx));
+        self.result().update(cx, ResultPane::reload_preview);
     }
 
     #[cfg(test)]
     pub fn preview<'a>(&'a self, cx: &'a App) -> &'a preview::Preview {
-        &self.panes.as_ref().unwrap().result.read(cx).preview
+        &self
+            .panes
+            .as_ref()
+            .expect("set in Forge::new")
+            .result
+            .read(cx)
+            .preview
     }
     #[cfg(test)]
     pub fn follow_preview(&mut self, cx: &mut Context<Self>) {
         self.publish(cx);
-        self.result().update(cx, |view, cx| view.follow_preview(cx));
+        self.result().update(cx, ResultPane::follow_preview);
     }
 }
 
@@ -393,6 +393,10 @@ impl Render for Forge {
                     .update(cx, |s, cx| s.set_value(session.draft, window, cx));
             }
         }
-        self.render_workspace(self.panes.as_ref().unwrap().elements(), window, cx)
+        self.render_workspace(
+            self.panes.as_ref().expect("built in new").elements(),
+            window,
+            cx,
+        )
     }
 }

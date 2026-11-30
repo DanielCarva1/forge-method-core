@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc::Sender},
+    sync::{Arc, Mutex, PoisonError, mpsc::Sender},
 };
 
 pub enum Command {
@@ -213,7 +213,7 @@ mod tests {
         };
         let before = history::Message {
             id: "before".into(),
-            role: "user",
+            role: history::Role::User,
             text: "Repeat".into(),
             images: vec![],
             incomplete: false,
@@ -414,28 +414,49 @@ pub async fn run_with_executable(
     let observed_user = last_user.clone();
     let tool_store = store.clone();
     let tool_work = work_id.clone();
-    let transport = Transport::start(&executable, Path::new(&work.root), move |p| {
-        let result = if p["tool"] == "forge_work" { tool_store.tool(&tool_work, p["arguments"].clone()) }
-            else { Err(anyhow!("Unknown Forge tool")) };
-        match result {
-            Ok(work) => json!({"success":true,"contentItems":[{"type":"inputText","text":serde_json::to_string(&work).unwrap()}]}),
-            Err(e) => json!({"success":false,"contentItems":[{"type":"inputText","text":e.to_string()}]}),
-        }
-    }, move |p| {
-        if matches!(p["method"].as_str(),Some("item/started"|"item/completed")) && p["params"]["item"]["type"]=="userMessage" {
-            *observed_user.lock().unwrap_or_else(|e|e.into_inner())=p["params"]["item"]["id"].as_str().map(str::to_owned);
-        }
-        if p["method"]=="turn/started" { *observed_turn.lock().unwrap_or_else(|e|e.into_inner())=p["params"]["turn"]["id"].as_str().map(str::to_owned); }
-        if p["method"]=="turn/completed" || p["method"]=="forge/disconnected" { *observed_turn.lock().unwrap_or_else(|e|e.into_inner())=None; }
-        let _=forward.send(Event::Protocol(p));
-    }).map_err(|e|anyhow!(e))?;
-    transport.request("initialize",json!({"clientInfo":{"name":"forge_desktop","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})).await.map_err(|e|anyhow!(e))?;
+    let transport = Transport::start(
+        &executable,
+        Path::new(&work.root),
+        move |p| {
+            let result = if p["tool"] == "forge_work" {
+                tool_store.tool(&tool_work, &p["arguments"])
+            } else {
+                Err(anyhow!("Unknown Forge tool"))
+            };
+            match result {
+                Ok(work) => {
+                    json!({"success":true,"contentItems":[{"type":"inputText","text":serde_json::to_string(&work).expect("Work serializes to JSON")}]})
+                }
+                Err(e) => {
+                    json!({"success":false,"contentItems":[{"type":"inputText","text":e.to_string()}]})
+                }
+            }
+        },
+        move |p| {
+            if matches!(
+                p["method"].as_str(),
+                Some("item/started" | "item/completed")
+            ) && p["params"]["item"]["type"] == "userMessage"
+            {
+                *observed_user.lock().unwrap_or_else(PoisonError::into_inner) =
+                    p["params"]["item"]["id"].as_str().map(str::to_owned);
+            }
+            if p["method"] == "turn/started" {
+                *observed_turn.lock().unwrap_or_else(PoisonError::into_inner) =
+                    p["params"]["turn"]["id"].as_str().map(str::to_owned);
+            }
+            if p["method"] == "turn/completed" || p["method"] == "forge/disconnected" {
+                *observed_turn.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            }
+            let _ = forward.send(Event::Protocol(p));
+        },
+    )?;
+    transport.request("initialize",json!({"clientInfo":{"name":"forge_desktop","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})).await?;
     let mut thread: Option<String> = None;
     let mut login_id: Option<String> = None;
     let account = transport
         .request("account/read", json!({"refreshToken":false}))
-        .await
-        .map_err(|e| anyhow!(e))?;
+        .await?;
     report_account(&account, &events);
     if !account["account"].is_null() || account["requiresOpenaiAuth"] == false {
         thread = Some(connect(&transport, &store, &work_id, &events, &last_user).await?);
@@ -459,8 +480,7 @@ pub async fn run_with_executable(
                 Command::Permission { id, allow } => {
                     transport
                         .permission(id, allow)
-                        .await
-                        .map_err(|e| anyhow!(e))?;
+                        .await?;
                 }
                 Command::Login => {
                     if thread.is_some() {
@@ -468,16 +488,14 @@ pub async fn run_with_executable(
                     }
                     let account = transport
                         .request("account/read", json!({"refreshToken":false}))
-                        .await
-                        .map_err(|e| anyhow!(e))?;
+                        .await?;
                     report_account(&account, &events);
                     if !account["account"].is_null() || account["requiresOpenaiAuth"] == false {
                         thread = Some(connect(&transport, &store, &work_id, &events, &last_user).await?);
                     } else {
                         let login = transport
                             .request("account/login/start", json!({"type":"chatgptDeviceCode"}))
-                            .await
-                            .map_err(|e| anyhow!(e))?;
+                            .await?;
                         let url = login["verificationUrl"]
                             .as_str()
                             .context("Login URL missing")?;
@@ -499,31 +517,29 @@ pub async fn run_with_executable(
                     if let Some(id) = login_id.take() {
                         transport
                             .request("account/login/cancel", json!({"loginId":id}))
-                            .await
-                            .map_err(|e| anyhow!(e))?;
+                            .await?;
                     }
                 }
                 Command::Send { text, model } => {
                     let attachments = store.session(&work_id)?.attachments;
-                    let input = crate::attachments::input(&text, &attachments)?;
+                    let mut input = crate::attachments::input(&text, &attachments)?;
                     let thread = thread.as_ref().context(tr!("Connect the agent first", "Conecte o agente primeiro"))?;
                     ensure!(!text.trim().is_empty(), tr!("Write a message", "Escreva uma mensagem"));
-                    let mut params =
-                        json!({"threadId":thread,"input":input});
                     let references = store.read(&work_id)?.attachments;
                     if !references.is_empty() {
                         let references = references.iter().map(|p| dunce::simplified(Path::new(p)).display().to_string()).collect::<Vec<_>>().join("\n");
-                        params["input"].as_array_mut().unwrap().push(json!({"type":"text","text":format!("Attached files for reference:\n{references}")}));
+                        input.push(json!({"type":"text","text":format!("Attached files for reference:\n{references}")}));
                     }
+                    let context = forge_core::PendingContext {
+                        after_user: last_user.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+                        expected_text: input.iter().filter_map(|p|p["text"].as_str()).collect::<Vec<_>>().join("\n"),
+                        expected_images: input.iter().filter_map(|p|p["path"].as_str()).map(str::to_owned).collect(),
+                        attachments: attachments.clone(),
+                    };
+                    let mut params = json!({"threadId":thread,"input":input});
                     if let Some(model) = model {
                         params["model"] = json!(model);
                     }
-                    let context = forge_core::PendingContext {
-                        after_user: last_user.lock().unwrap_or_else(|e|e.into_inner()).clone(),
-                        expected_text: params["input"].as_array().unwrap().iter().filter_map(|p|p["text"].as_str()).collect::<Vec<_>>().join("\n"),
-                        expected_images: params["input"].as_array().unwrap().iter().filter_map(|p|p["path"].as_str()).map(str::to_owned).collect(),
-                        attachments: attachments.clone(),
-                    };
                     // Persist the boundary before writing to the transport. Never replay an unknown send.
                     store.update_session(&work_id, |s| {
                         ensure!(s.pending.is_none(), tr!("Check the previous send in the history before continuing", "Confira o envio anterior no histórico antes de continuar"));
@@ -538,9 +554,9 @@ pub async fn run_with_executable(
                             result = &mut response => break result,
                             command = commands.recv() => match command {
                                 Some(Command::Interrupt) => {
-                                    let turn = active_turn.lock().unwrap_or_else(|e|e.into_inner()).clone();
+                                    let turn = active_turn.lock().unwrap_or_else(PoisonError::into_inner).clone();
                                     if let Some(turn) = turn {
-                                        transport.request("turn/interrupt",json!({"threadId":thread,"turnId":turn})).await.map_err(|e|anyhow!(e))?;
+                                        transport.request("turn/interrupt",json!({"threadId":thread,"turnId":turn})).await?;
                                     } else {
                                         transport.shutdown().await;
                                         return Err(anyhow!(tr!("The send was interrupted without confirmation. Reconnect to check the history before sending again.", "Envio interrompido sem confirmação. Reconecte para conferir o histórico antes de reenviar.")));
@@ -550,21 +566,21 @@ pub async fn run_with_executable(
                                     transport.shutdown().await;
                                     return Err(anyhow!(tr!("The connection closed before the send was confirmed.", "Conexão encerrada antes da confirmação do envio.")));
                                 }
-                                Some(Command::Permission {id,allow}) => { transport.permission(id,allow).await.map_err(|e|anyhow!(e))?; }
-                                Some(Command::Answer {id,answers}) => { transport.answer(id,thread.clone(),answers).await.map_err(|e|anyhow!(e))?; }
+                                Some(Command::Permission {id,allow}) => { transport.permission(id,allow).await?; }
+                                Some(Command::Answer {id,answers}) => { transport.answer(id,thread.clone(),answers).await?; }
                                 Some(_) => { let _=events.send(Event::Error(tr!("Wait for the current send to be confirmed before starting another action.", "Aguarde a confirmação do envio atual antes de iniciar outra ação.").into())); }
                             }
                         }
                     };
                     if let Err(error) = sent {
-                        if crate::codex_transport::is_request_rejected(error) {
+                        if crate::codex_transport::is_request_rejected(&error) {
                             store.update_session(&work_id, |s| {
                                 s.pending = None;
                                 s.pending_context = None;
                                 Ok(())
                             })?;
                         }
-                        return Err(anyhow!(error));
+                        return Err(error);
                     }
                     store.update_session(&work_id, |s| {
                         s.pending = None;
@@ -581,20 +597,18 @@ pub async fn run_with_executable(
                     let thread = thread.as_ref().context("No connected conversation")?;
                     let turn = active_turn
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .unwrap_or_else(PoisonError::into_inner)
                         .clone();
                     if let Some(turn) = turn {
                         transport
                             .request("turn/interrupt", json!({"threadId":thread,"turnId":turn}))
-                            .await
-                            .map_err(|e| anyhow!(e))?;
+                            .await?;
                     }
                 }
                 Command::Answer { id, answers } => {
                     transport
                         .answer(id, thread.clone().context("No conversation")?, answers)
-                        .await
-                        .map_err(|e| anyhow!(e))?;
+                        .await?;
                 }
             }
             Ok(())
@@ -634,16 +648,12 @@ async fn connect(
                 "thread/read",
                 json!({"threadId":thread,"includeTurns":false}),
             )
-            .await
-            .map_err(|e| anyhow!(e))?;
-        history::validate(&read["thread"], &work.root, Some(&thread)).map_err(|e| anyhow!(e))?;
+            .await?;
+        history::validate(&read["thread"], &work.root, Some(&thread))?;
         params["threadId"] = json!(thread);
         params["excludeTurns"] = json!(true);
-        let result = transport
-            .request("thread/resume", params)
-            .await
-            .map_err(|e| anyhow!(e))?;
-        history::validate(&result["thread"], &work.root, Some(&thread)).map_err(|e| anyhow!(e))?;
+        let result = transport.request("thread/resume", params).await?;
+        history::validate(&result["thread"], &work.root, Some(&thread))?;
         ensure!(
             result["thread"]["status"]["type"] != "active",
             tr!(
@@ -655,16 +665,15 @@ async fn connect(
         let mut seen = HashSet::new();
         let mut bytes = 0;
         loop {
-            let page=transport.request("thread/turns/list",json!({"threadId":thread,"cursor":cursor,"limit":1,"sortDirection":"asc","itemsView":"full"})).await.map_err(|e|anyhow!(e))?;
+            let page=transport.request("thread/turns/list",json!({"threadId":thread,"cursor":cursor,"limit":1,"sortDirection":"asc","itemsView":"full"})).await?;
             bytes += page.to_string().len();
             ensure!(
                 bytes <= 128 * 1024 * 1024 && seen.len() < 4096,
                 "History exceeds this client's read limit; nothing was deleted"
             );
-            messages.extend(
-                history::messages_from_turns(page["data"].as_array().context("Missing history")?)
-                    .map_err(|e| anyhow!(e))?,
-            );
+            messages.extend(history::messages_from_turns(
+                page["data"].as_array().context("Missing history")?,
+            )?);
             cursor = page["nextCursor"].clone();
             if cursor.is_null() {
                 break;
@@ -674,12 +683,8 @@ async fn connect(
         thread
     } else {
         params["dynamicTools"] = json!([tool_spec()]);
-        let result = transport
-            .request("thread/start", params)
-            .await
-            .map_err(|e| anyhow!(e))?;
-        let thread =
-            history::validate(&result["thread"], &work.root, None).map_err(|e| anyhow!(e))?;
+        let result = transport.request("thread/start", params).await?;
+        let thread = history::validate(&result["thread"], &work.root, None)?;
         store.update_session(id, |s| {
             s.thread = Some(thread.clone());
             s.host = Some("codex".into());
@@ -690,10 +695,10 @@ async fn connect(
     if reconcile_pending(store, id, &messages)? {
         let _ = events.send(Event::Sent);
     }
-    *last_user.lock().unwrap_or_else(|e| e.into_inner()) = messages
+    *last_user.lock().unwrap_or_else(PoisonError::into_inner) = messages
         .iter()
         .rev()
-        .find(|m| m.role == "user")
+        .find(|m| m.role == history::Role::User)
         .map(|m| m.id.clone());
     let _ = events.send(Event::Ready {
         thread: thread.clone(),
@@ -716,7 +721,10 @@ fn reconcile_pending(store: &Store, id: &str, messages: &[history::Message]) -> 
     let (Some(text), Some(context)) = (&before.pending, &before.pending_context) else {
         return Ok(false);
     };
-    let users: Vec<_> = messages.iter().filter(|m| m.role == "user").collect();
+    let users: Vec<_> = messages
+        .iter()
+        .filter(|m| m.role == history::Role::User)
+        .collect();
     let start = match &context.after_user {
         Some(id) => match users.iter().position(|m| &m.id == id) {
             Some(index) => index + 1,

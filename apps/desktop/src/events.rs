@@ -2,9 +2,9 @@ use super::*;
 use serde_json::Value;
 
 impl Forge {
-    pub(super) fn protocol_event(&mut self, event: Value) {
+    pub(super) fn protocol_event(&mut self, event: &Value) {
         if let Some(work) = &self.work {
-            self.activity.observe(&event, Path::new(&work.root));
+            self.activity.observe(event, Path::new(&work.root));
         }
         let params = &event["params"];
         match event["method"].as_str().unwrap_or("") {
@@ -22,10 +22,11 @@ impl Forge {
             "item/agentMessage/delta" => {
                 let id = params["itemId"].as_str().unwrap_or("");
                 let text = params["delta"].as_str().unwrap_or("");
+                // Copy-on-write: only the streaming message is copied when the view still shares it.
                 if let Some(message) = self.messages.iter_mut().find(|m| m.id == id) {
-                    message.text.push_str(text);
+                    Arc::make_mut(message).text.push_str(text);
                 } else {
-                    self.messages.push(Message { id: id.into(), role: "agent", text: text.into(), images: vec![], incomplete: true });
+                    self.messages.push(Arc::new(Message { id: id.into(), role: Role::Agent, text: text.into(), images: vec![], incomplete: true }));
                 }
                 self.remeasure_message(id);
             }
@@ -37,28 +38,28 @@ impl Forge {
                     self.status = tr!("The agent is waiting for your reply. Write below.", "O agente aguarda sua resposta. Escreva abaixo.").into();
                 }
                 let role = match item["type"].as_str() {
-                    Some("agentMessage") => Some("agent"),
-                    Some("imageGeneration") if item["status"] == "completed" && item["savedPath"].is_string() => Some("agent"),
-                    Some("userMessage") => Some("user"),
+                    Some("agentMessage") => Some(Role::Agent),
+                    Some("imageGeneration") if item["status"] == "completed" && item["savedPath"].is_string() => Some(Role::Agent),
+                    Some("userMessage") => Some(Role::User),
                     _ => None,
                 };
                 if let Some(role) = role {
-                    let text = if role == "agent" {
+                    let text = if role == Role::Agent {
                         item["text"].as_str().unwrap_or("").to_owned()
                     } else {
                         item["content"].as_array().into_iter().flatten().filter_map(|p|p["text"].as_str()).collect::<Vec<_>>().join("\n")
                     };
                     let id = item["id"].as_str().unwrap_or("");
-                    if let Some(message) = self.messages.iter_mut().find(|m| m.id == id) {
-                        message.text = text;
-                        message.incomplete = false;
-                        message.images = forge_desktop::attachments::message_images(item);
-                    } else {
-                        self.messages.push(Message { id: id.into(), role, text, images: forge_desktop::attachments::message_images(item), incomplete: false });
+                    let message = Arc::new(Message { id: id.into(), role, text, images: forge_desktop::attachments::message_images(item), incomplete: false });
+                    match self.messages.iter_mut().find(|m| m.id == id) {
+                        Some(old) => *old = message,
+                        None => self.messages.push(message),
                     }
                     self.remeasure_message(id);
+                } else {
+                    // Conversation messages never change work records; tool items may.
+                    self.refresh();
                 }
-                self.refresh();
             }
             "turn/started" => { self.activity.start(); self.busy = true; self.reply_requested = false; self.error = None; self.status = tr!("Working…", "Trabalhando…").into(); }
             "turn/completed" => {
@@ -82,7 +83,7 @@ impl Forge {
                 self.refresh();
             }
             "forge/questions" => {
-                if let Ok(request) = serde_json::from_value(params["questions"].clone()) {
+                if let Ok(request) = serde::Deserialize::deserialize(&params["questions"]) {
                     self.question.push_back((params["id"].as_str().unwrap_or("").into(), request));
                 }
             }
@@ -90,15 +91,10 @@ impl Forge {
                 self.question.retain(|(id,_)|params["id"].as_str()!=Some(id));
             }
             "forge/disconnected" => {
-                self.activity.finish(activity::Phase::Disconnected);
-                self.commands = None;
-                self.task = None;
-                self.queued = None;
-                self.ready = false;
-                self.busy = false;
-                self.reply_requested = false;
-                self.permission.clear();
-                self.question.clear();
+                // Late host errors may still follow the disconnect, so keep receiving them.
+                let rx = self.rx.take();
+                self.disconnect();
+                self.rx = rx;
                 self.status = tr!("Agent disconnected", "Agente desconectado").into();
                 self.error.get_or_insert_with(|| tr!("The connection closed. Your work was kept; reconnect to check the history.", "Conexão encerrada. O trabalho foi preservado; reconecte para conferir o histórico.").into());
             }

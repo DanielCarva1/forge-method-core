@@ -66,8 +66,8 @@ the real signed-in Codex: first run failed once on a 30s reconnect timeout
 
 Delivery: package at `D:/forge-method-core-build-cache/current-package`.
 Installer SHA256 `E1D5D2CFE06EE7B3CE33B4D3831C959DBEFBDBACA4B08D6ED929080522BD12BD`.
-0.3.1 is installed at `D:/UserApps/User/ForgeNative/bin`. The public release is
-still 0.3.0 (`desktop-v0.3.0`); 0.3.1 is committed locally, not published.
+0.3.1 is installed at `D:/UserApps/User/ForgeNative/bin`. Release
+`desktop-v0.3.1` (latest) holds this installer; the public download matched its SHA256.
 
 Limits: an installed agent (Codex, Claude Agent ACP or OpenCode) is still required
 to use Forge. See READINESS and the development plan for acceptance limits.

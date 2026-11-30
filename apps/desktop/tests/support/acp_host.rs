@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::needless_pass_by_value)] // Disposable protocol fixture.
 //! Controlled ACP peer; built only for integration tests.
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};

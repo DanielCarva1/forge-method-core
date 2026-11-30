@@ -690,7 +690,7 @@ impl Forge {
                     }),
                 )
                 .child(header)
-                .child(contents[pane].take().unwrap());
+                .child(contents[pane].take().expect("each pane is drawn once"));
             if width >= 800. && self.layout.maximized.is_none() {
                 for (index, (direction, [x, y, w, h])) in
                     resize_handles(rect[2], rect[3]).into_iter().enumerate()
@@ -774,7 +774,7 @@ impl Forge {
             );
             result.update(cx, |view, _| {
                 view.preview.frame = frame;
-                view.preview.covers = covers.clone();
+                view.preview.covers.clone_from(&covers);
             });
             stage = stage.child(
                 gpui_kit::canvas(

@@ -46,7 +46,7 @@ impl Target {
                 .unwrap_or_else(|| path.parent().unwrap_or(&path).to_path_buf());
             let mut url = url::Url::parse("http://forge-preview.localhost/")?;
             {
-                let mut segments = url.path_segments_mut().unwrap();
+                let mut segments = url.path_segments_mut().expect("an http URL has a path");
                 segments.clear();
                 for component in path.strip_prefix(&root)?.components() {
                     segments.push(&component.as_os_str().to_string_lossy());
