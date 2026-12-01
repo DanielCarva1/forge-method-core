@@ -32,11 +32,13 @@ pub struct Row {
 
 /// Splits a long reply into rows of about 4 KB, so a stream lays out only a bounded
 /// part of it: after a blank line outside code; between code lines, reopening the
-/// fence; at any line after 8 KB; inside a longer line. A boundary depends only on
-/// the text before it, so appending never moves the rows already shown.
+/// fence; at any line after 6 KB; after a space in a line already over 1 KB outside
+/// code; at 8 KB inside any line. A boundary depends only on the text before it, so
+/// appending never moves the rows already shown.
 pub fn rows(text: &str) -> Vec<Row> {
     const ROW: usize = 4096;
     const MAX: usize = 2 * ROW;
+    const LINE: usize = ROW + ROW / 2;
     let (mut rows, mut row) = (vec![], Row::default());
     // The open fence (marker range, character, length), and whether this row holds code of it.
     let (mut fence, mut code, mut blank, mut at) =
@@ -52,7 +54,7 @@ pub fn rows(text: &str) -> Vec<Row> {
         let size = at - row.range.start;
         let split = match fence {
             Some(_) => code && !closing && size >= ROW,
-            None => size >= MAX || (blank && size >= ROW),
+            None => size >= LINE || (blank && size >= ROW),
         };
         if split {
             let joined = fence.is_some() || !blank;
@@ -68,9 +70,17 @@ pub fn rows(text: &str) -> Vec<Row> {
             code = false;
         }
         let end = at + line.len();
-        while end - row.range.start > MAX {
-            let cut = text.floor_char_boundary(row.range.start + MAX).max(at + 1);
-            let cut = text.ceil_char_boundary(cut);
+        loop {
+            // Prose wraps anyway, so a long line breaks after a word; code only at the limit.
+            let from = text.ceil_char_boundary((row.range.start + ROW).max(at + 1024));
+            let until = text.floor_char_boundary(end.min(row.range.start + MAX));
+            let cut = match text.get(from..until).and_then(|s| s.find(' ')) {
+                Some(space) if fence.is_none() => from + space + 1,
+                _ if end - row.range.start > MAX => text.ceil_char_boundary(
+                    text.floor_char_boundary(row.range.start + MAX).max(at + 1),
+                ),
+                _ => break,
+            };
             rows.push(Row {
                 range: row.range.start..cut,
                 ..row
@@ -282,6 +292,12 @@ After the code.
             (0..3000)
                 .map(|n| format!("\"k{n}\":\"é{n}\","))
                 .collect::<String>()
+        );
+        let prose = rows(&paragraph);
+        assert!(
+            prose
+                .iter()
+                .all(|r| r.range.len() <= 4200 && paragraph[r.range.clone()].ends_with(' '))
         );
         for text in [paragraph, lines, code, json] {
             let all = rows(&text);
