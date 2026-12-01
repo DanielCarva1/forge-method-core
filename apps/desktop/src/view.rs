@@ -152,7 +152,7 @@ impl Render for Conversation {
         let count = self.scroll.item_count();
         for (ix, ((a, ra), (b, rb))) in self.rows.iter().zip(&rows).enumerate().take(count) {
             let same = Arc::ptr_eq(a, b)
-                || (a.text[ra.clone()] == b.text[rb.clone()]
+                || (a.text[ra.range.clone()] == b.text[rb.range.clone()]
                     && a.images == b.images
                     && a.role == b.role);
             if ra != rb || !same {
@@ -1123,10 +1123,26 @@ impl Conversation {
     }
 
     fn render_message(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some((message, range)) = self.rows.get(index).cloned() else {
+        let Some((message, row)) = self.rows.get(index).cloned() else {
             return div().into_any_element();
         };
+        let range = row.range.clone();
         let (first, last) = (range.start == 0, range.end == message.text.len());
+        // Code split across rows reads as one block: the border and padding where the
+        // block continues (15 px: `pt`/`pb` 14 and the border) are clipped.
+        let code_continues = self
+            .rows
+            .get(index + 1)
+            .is_some_and(|(next, row)| Arc::ptr_eq(next, &message) && row.fence.is_some());
+        let text = match &row.fence {
+            Some(fence) => format!(
+                "{}
+{}",
+                &message.text[fence.clone()],
+                &message.text[range.clone()]
+            ),
+            None => message.text[range.clone()].to_owned(),
+        };
         let scale = (f32::from(window.viewport_size().width) / 1700.).clamp(1., 1.35);
         let muted = cx.theme().muted_foreground;
         let owner = self.owner.0.clone();
@@ -1154,7 +1170,7 @@ impl Conversation {
             .debug_selector(move || format!("message-{index}"))
             .when(first, Styled::pt_4)
             // A row continuing a reply keeps the paragraph gap its text view leaves out.
-            .when(!first, |row| row.pt(rems(0.75)))
+            .when(!first && !row.joined, |row| row.pt(rems(0.75)))
             .when(last, Styled::pb_4)
             .flex()
             .flex_col()
@@ -1190,14 +1206,31 @@ impl Conversation {
                 )
             })
             .child(
-                TextView::markdown(
-                    SharedString::from(format!("msg-{}-{}", message.id, range.start)),
-                    message.text[range].to_owned(),
-                )
-                .selectable(true)
-                .on_link_click(move |url, _, _, cx| {
-                    let _ = owner.update(cx, |this, cx| this.open_reference(url, cx));
-                }),
+                div()
+                    .when(row.fence.is_some() || code_continues, |clip| {
+                        clip.overflow_hidden()
+                    })
+                    .child(
+                        div()
+                            .when(row.fence.is_some(), |text| text.mt(px(-15.)))
+                            .when(code_continues, |text| text.mb(px(-15.)))
+                            .child(
+                                TextView::markdown(
+                                    SharedString::from(format!(
+                                        "msg-{}-{}",
+                                        message.id, range.start
+                                    )),
+                                    text,
+                                )
+                                .selectable(true)
+                                .on_link_click(
+                                    move |url, _, _, cx| {
+                                        let _ = owner
+                                            .update(cx, |this, cx| this.open_reference(url, cx));
+                                    },
+                                ),
+                            ),
+                    ),
             )
             .when(last, |row| row.child(message_images))
             .into_any_element()

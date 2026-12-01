@@ -20,23 +20,87 @@ pub struct Message {
     pub images: Vec<String>,
 }
 
-/// Splits a long reply after blank lines outside code fences. A boundary depends only
-/// on the text before it, so appending never moves the rows already shown.
-pub fn rows(text: &str) -> Vec<Range<usize>> {
+/// One list row of a reply: the part of its text shown.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Row {
+    pub range: Range<usize>,
+    /// The fence to reopen, as a range of the text, when the row starts inside fenced code.
+    pub fence: Option<Range<usize>>,
+    /// The row continues the previous one without a paragraph break.
+    pub joined: bool,
+}
+
+/// Splits a long reply into rows of about 4 KB, so a stream lays out only a bounded
+/// part of it: after a blank line outside code; between code lines, reopening the
+/// fence; at any line after 8 KB; inside a longer line. A boundary depends only on
+/// the text before it, so appending never moves the rows already shown.
+pub fn rows(text: &str) -> Vec<Row> {
     const ROW: usize = 4096;
-    let (mut rows, mut start, mut end, mut fence) = (vec![], 0, 0, false);
+    const MAX: usize = 2 * ROW;
+    let (mut rows, mut row) = (vec![], Row::default());
+    // The open fence (marker range, character, length), and whether this row holds code of it.
+    let (mut fence, mut code, mut blank, mut at) =
+        (None::<(Range<usize>, u8, usize)>, false, false, 0);
     for line in text.split_inclusive('\n').filter(|_| text.len() > ROW) {
-        end += line.len();
-        let code = line.trim_start();
-        if code.starts_with("```") || code.starts_with("~~~") {
-            fence = !fence;
-        } else if !fence && code.is_empty() && line.ends_with('\n') && end - start >= ROW {
-            rows.push(start..end);
-            start = end;
+        let trimmed = line.trim_start();
+        let run = |c: u8| trimmed.bytes().take_while(|&b| b == c).count();
+        // A line that is, or may still become, the closing fence stays with the code it closes.
+        let closing = fence.as_ref().is_some_and(|&(_, c, len)| {
+            let rest = &trimmed[run(c)..];
+            (run(c) >= len || !line.ends_with('\n')) && rest.trim().is_empty()
+        });
+        let size = at - row.range.start;
+        let split = match fence {
+            Some(_) => code && !closing && size >= ROW,
+            None => size >= MAX || (blank && size >= ROW),
+        };
+        if split {
+            let joined = fence.is_some() || !blank;
+            rows.push(Row {
+                range: row.range.start..at,
+                ..row
+            });
+            row = Row {
+                range: at..at,
+                fence: fence.as_ref().map(|f| f.0.clone()),
+                joined,
+            };
+            code = false;
         }
+        let end = at + line.len();
+        while end - row.range.start > MAX {
+            let cut = text.floor_char_boundary(row.range.start + MAX).max(at + 1);
+            let cut = text.ceil_char_boundary(cut);
+            rows.push(Row {
+                range: row.range.start..cut,
+                ..row
+            });
+            row = Row {
+                range: cut..cut,
+                fence: fence.as_ref().map(|f| f.0.clone()),
+                joined: true,
+            };
+        }
+        blank = fence.is_none() && trimmed.is_empty();
+        if closing && line.ends_with('\n') {
+            fence = None;
+        } else if fence.is_some() {
+            code = true;
+        } else if let Some(c) = (*b"`~")
+            .into_iter()
+            .find(|&c| run(c) >= 3 && (c == b'~' || !trimmed[run(c)..].contains('`')))
+        {
+            let indent = line.len() - trimmed.len();
+            fence = Some((at..at + indent + run(c), c, run(c)));
+            code = false;
+        }
+        at = end;
     }
-    if start < text.len() || rows.is_empty() {
-        rows.push(start..text.len());
+    if row.range.start < text.len() || rows.is_empty() {
+        rows.push(Row {
+            range: row.range.start..text.len(),
+            ..row
+        });
     }
     rows
 }
@@ -158,13 +222,89 @@ mod tests {
     #[test]
     fn long_replies_split_after_blank_lines_outside_code_and_keep_shown_rows() {
         let text = format!(
-            "{}\n\n```\n{}\n\n```\n\nend",
+            "{}
+
+```
+{}
+
+```
+
+end",
             "a".repeat(5000),
             "b".repeat(5000)
         );
-        let rows = rows(&text);
-        assert_eq!(rows, [0..5002, 5002..10013, 10013..text.len()]);
-        assert_eq!(rows[..1], super::rows(&text[..5100])[..1]);
-        assert_eq!(super::rows("short\n\ntext"), vec![0..11]);
+        let ranges: Vec<_> = rows(&text).into_iter().map(|r| r.range).collect();
+        assert_eq!(ranges, [0..5002, 5002..10007, 10007..text.len()]);
+        assert_eq!(rows(&text)[2].fence, Some(5002..5005));
+        assert_eq!(
+            super::rows(
+                "short
+
+text"
+            )
+            .len(),
+            1
+        );
+    }
+
+    /// Rows of any shape stay bounded, cover the text, keep fences and never move once shown.
+    #[test]
+    fn replies_without_blank_lines_split_into_bounded_stable_rows() {
+        let paragraph = "One long sentence with **bold** text. ".repeat(3000);
+        let lines = (0..3000)
+            .map(|n| {
+                format!(
+                    "log line {n}
+"
+                )
+            })
+            .collect::<String>();
+        let code = format!(
+            "Intro
+
+~~~~json
+{}~~~~
+After the code.
+",
+            (0..3000)
+                .map(|n| format!(
+                    "  {{\"id\": {n}}},
+```
+"
+                ))
+                .collect::<String>()
+        );
+        let json = format!(
+            "```json
+{{{}}}
+```
+",
+            (0..3000)
+                .map(|n| format!("\"k{n}\":\"é{n}\","))
+                .collect::<String>()
+        );
+        for text in [paragraph, lines, code, json] {
+            let all = rows(&text);
+            assert!(all.len() > 4, "{}", &text[..40]);
+            assert_eq!(all.last().unwrap().range.end, text.len());
+            for pair in all.windows(2) {
+                assert_eq!(pair[0].range.end, pair[1].range.start);
+            }
+            for row in &all {
+                assert!(row.range.len() <= 8192 + 64, "{row:?}");
+                if let Some(fence) = &row.fence {
+                    let marker = text[fence.clone()].trim_start();
+                    assert!(marker == "```" || marker == "~~~~", "{marker:?}");
+                    assert!(row.joined);
+                }
+            }
+            for end in (0..text.len())
+                .step_by(997)
+                .filter(|&end| text.is_char_boundary(end))
+            {
+                let shown = rows(&text[..end]);
+                assert_eq!(shown[..shown.len() - 1], all[..shown.len() - 1]);
+            }
+        }
     }
 }

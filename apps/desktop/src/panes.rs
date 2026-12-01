@@ -64,7 +64,7 @@ pub(super) struct Conversation {
     pub answers: Vec<Entity<TextareaState>>,
     pub question_id: Option<String>,
     /// List rows: a message and the part of its text shown.
-    pub rows: Vec<(Arc<Message>, std::ops::Range<usize>)>,
+    pub rows: Vec<(Arc<Message>, forge_desktop::history::Row)>,
     pub thumbnails: Entity<media::Thumbnails>,
     #[cfg(test)]
     pub renders: usize,
