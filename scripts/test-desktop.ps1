@@ -127,7 +127,7 @@ try {
         try {
             [Environment]::SetEnvironmentVariable('FORGE_LIVE_JOURNEY', $(if ($name -eq 'LiveJourney') { '1' } else { $null }), 'Process')
             [Environment]::SetEnvironmentVariable('FORGE_PERF_DIR', $(if ($measured) { Join-Path $scratch $name.ToLower() } else { $null }), 'Process')
-            $limit = if ($name -in @('LiveJourney', 'Streaming') -and -not $PSBoundParameters.ContainsKey('TimeoutSeconds')) { 600 } else { $TimeoutSeconds }
+            $limit = if ($name -eq 'LiveJourney' -and -not $PSBoundParameters.ContainsKey('TimeoutSeconds')) { 600 } else { $TimeoutSeconds }
             $run = Invoke-CheckedProcess $binary $arguments $limit
         } finally {
             [Environment]::SetEnvironmentVariable('FORGE_LIVE_JOURNEY', $savedLive, 'Process')
