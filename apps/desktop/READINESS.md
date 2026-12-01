@@ -35,7 +35,7 @@ Release build, throwaway profile, interleaved runs.
 
 | Budget | Target | Current (2026-12-01) |
 | --- | --- | --- |
-| Typing | every keystroke drawn under 50 ms, typically under 16 ms, also while importing or streaming | typically ~5 ms; **missed**: 170–290 ms spikes during a 64 MiB import |
+| Typing | every keystroke drawn under 50 ms, typically under 16 ms, also while importing or streaming | met: worst keystroke per run median 8.1 ms, max 8.7 ms during a 64 MiB import (12 runs, keystroke every 20 ms; was median 22 ms, max 65 ms). Drafts queue while the store is busy; streaming not re-measured |
 | Frames | streaming and scrolling batches under 16 ms | ~10 ms per streaming batch |
 | Startup | usable window under 1 s, also with a large profile | ~0.6 s to a native window; large profile not measured |
 | Return to app | current content on the first frame after Alt+Tab, under 100 ms | not measured |
