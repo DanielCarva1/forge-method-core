@@ -992,7 +992,32 @@ fn native_streaming_reply_keeps_input_responsive() -> Result<()> {
             "## Section {n}\n\nThis paragraph explains **step {n}** with `code` and a [link](https://example.com/{n}).\n\n- first point for {n}\n- second point\n\n```rust\nlet value = {n};\n```\n\n"
         )
     };
-    let reply = (0..1000).map(section).collect::<String>()[..total].to_owned();
+    // FORGE_STREAM_SHAPE picks a reply with no blank line to split at.
+    let shape = std::env::var("FORGE_STREAM_SHAPE").unwrap_or_else(|_| "markdown".into());
+    let body: String = match shape.as_str() {
+        "markdown" => (0..1000).map(section).collect(),
+        "paragraph" => (0..2000)
+            .map(|n| format!("Sentence {n} of one long paragraph with **bold** and `code`. "))
+            .collect(),
+        "code" => format!(
+            "```json\n{}",
+            (0..4000)
+                .map(|n| format!("  {{\"id\": {n}, \"name\": \"item {n}\"}},\n"))
+                .collect::<String>()
+        ),
+        "json" => format!(
+            "```json\n{{\"items\":[{}]}}",
+            (0..5000)
+                .map(|n| format!("{{\"id\":{n},\"name\":\"item {n}\"}},"))
+                .collect::<String>()
+        ),
+        other => anyhow::bail!("Unknown FORGE_STREAM_SHAPE {other}"),
+    };
+    anyhow::ensure!(
+        body.len() >= total,
+        "Stream shape is shorter than the stream"
+    );
+    let reply = body[..total].to_owned();
     let stream = |id: &str| -> Vec<Vec<Value>> {
         let mut at = 0;
         let deltas: Vec<Value> = sizes.iter().map(|size| {
@@ -1041,6 +1066,8 @@ fn native_streaming_reply_keeps_input_responsive() -> Result<()> {
                         }
                         window.draw(cx).clear(cx);
                     }).map_err(|e| e.to_string())?;
+                    let renders = |cx: &mut AsyncApp| view.read_with(cx, |this, cx| this.panes.as_ref().map_or(0, |p| p.conversation.read(cx).renders));
+                    let rendered = renders(cx);
                     let (mut batch_ms, mut allocations, mut bytes, mut handled) = (vec![], vec![], vec![], 0);
                     let cpu = cpu_ms();
                     for batch in batches {
@@ -1073,7 +1100,7 @@ fn native_streaming_reply_keeps_input_responsive() -> Result<()> {
                     let raw = batch_ms.clone();
                     median(&mut batch_ms);
                     results.insert(name.into(), json!({
-                        "batches": raw.len(), "keystrokes_handled": handled, "cpu_ms": cpu,
+                        "batches": raw.len(), "keystrokes_handled": handled, "cpu_ms": cpu, "conversation_renders": renders(cx) - rendered,
                         "batch_ms_median": batch_ms[batch_ms.len() / 2], "batch_ms_p95": batch_ms[batch_ms.len() * 95 / 100],
                         "batch_ms_max": batch_ms[batch_ms.len() - 1], "first_10pct_ms": first, "last_10pct_ms": last,
                         "allocations_per_batch_median": median(&mut allocations), "bytes_per_batch_median": median(&mut bytes),
@@ -1084,7 +1111,7 @@ fn native_streaming_reply_keeps_input_responsive() -> Result<()> {
                 if draft != "x".repeat(keystrokes) { return Err(format!("Typing during streaming was not preserved: {} of {keystrokes}", draft.len())); }
                 let metrics = json!({
                     "scope":"One native Windows run with a hidden 1600x1000 window; 2,000-message history, then a ~100 KB markdown reply as 3,000 deltas in batches of 15 (production poll: protocol_event, publish, one keystroke, draw), 60 ms apart. Times are CPU dispatch/draw, not GPU presentation; CPU and allocations are process-wide.",
-                    "reply_bytes": reply.len(), "passes": results,
+                    "shape": shape, "reply_bytes": reply.len(), "passes": results,
                 });
                 std::fs::write(output.join("metrics.json"), serde_json::to_vec_pretty(&metrics).unwrap()).map_err(|e| e.to_string())?;
                 eprintln!("{metrics}");
