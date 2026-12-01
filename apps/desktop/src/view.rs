@@ -935,10 +935,9 @@ impl Render for ResultPane {
                             tr!("Not confirmed as done", "Sem confirmação de conclusão")
                         }
                     };
-                    details = details.child(div().text_xs().child(
-                        format!("{}{} · {status}", entry.label,
-                        entry.file.as_ref().map(|file| format!(" · {file}")).unwrap_or_default()),
-                    ));
+                    let file = entry.file.as_ref().map_or_default(|f| format!(" · {f}"));
+                    let line = format!("{}{file} · {status}", entry.label);
+                    details = details.child(div().text_xs().child(line));
                 }
                 activity = activity.child(details);
             }

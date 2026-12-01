@@ -440,18 +440,13 @@ impl Forge {
                     .overflow_hidden()
                     .text_base()
                     .text_color(rgb(if dark { 0xc6c6bc } else { 0x454a45 }))
-                    .child(
-                        self.work
-                            .as_ref()
-                            .map(|w| {
-                                if w.objective.is_empty() {
-                                    tr!("New creation", "Nova criação").into()
-                                } else {
-                                    w.objective.chars().take(60).collect::<String>()
-                                }
-                            })
-                            .unwrap_or_default(),
-                    ),
+                    .child(self.work.as_ref().map_or_default(|w| {
+                        if w.objective.is_empty() {
+                            tr!("New creation", "Nova criação").into()
+                        } else {
+                            w.objective.chars().take(60).collect::<String>()
+                        }
+                    })),
             )
             .child(
                 div()
@@ -545,8 +540,7 @@ impl Forge {
                 let root = self
                     .work
                     .as_ref()
-                    .map(|w| PathBuf::from(&w.root))
-                    .unwrap_or_default();
+                    .map_or_default(|w| PathBuf::from(&w.root));
                 header = header
                     .when(preview_loading, |bar| {
                         bar.child(

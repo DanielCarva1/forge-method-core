@@ -299,11 +299,7 @@ impl Forge {
         self.scroll.reset(0);
 
         self.error = None;
-        let draft = self
-            .store
-            .session(&work.id)
-            .map(|s| s.draft)
-            .unwrap_or_default();
+        let draft = self.store.session(&work.id).map_or_default(|s| s.draft);
         self.work = Some(work);
         self.input
             .update(cx, |s, cx| s.set_value(draft, window, cx));
@@ -505,8 +501,7 @@ impl Forge {
         let events = self
             .rx
             .as_ref()
-            .map(|rx| rx.try_iter().collect::<Vec<_>>())
-            .unwrap_or_default();
+            .map_or_default(|rx| rx.try_iter().collect::<Vec<_>>());
         let changed = !events.is_empty();
         for event in events {
             match event {
