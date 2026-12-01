@@ -2749,3 +2749,322 @@ fn native_return_to_app_shows_current_reply() -> Result<()> {
         .clone()
         .map_err(|e| anyhow::anyhow!(e))
 }
+
+/// Median and max of a sample, as reported by the measured checks.
+fn median_max(values: &[f64]) -> Value {
+    let mut v = values.to_vec();
+    v.sort_by(f64::total_cmp);
+    json!({"median": v[v.len() / 2], "max": v[v.len() - 1], "n": v.len()})
+}
+
+/// The Win32 handle of a window, to prove a measured window never became visible.
+#[cfg(windows)]
+fn hwnd_of(window: &Window) -> windows::Win32::Foundation::HWND {
+    match raw_window_handle::HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
+        Ok(raw_window_handle::RawWindowHandle::Win32(h)) => {
+            windows::Win32::Foundation::HWND(h.hwnd.get() as _)
+        }
+        _ => panic!("No Win32 window handle"),
+    }
+}
+
+/// Whether a window of this test process is the foreground window (the user's own
+/// window changes are not ours to judge).
+#[cfg(windows)]
+fn own_window_is_foreground() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut process = 0;
+    // SAFETY: reads the foreground window's owning process id into a live local.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&raw mut process)) };
+    process == std::process::id()
+}
+
+/// Startup path with a large profile against an empty one: Store open and list, the
+/// window and `Forge::new`, the last conversation's history parsed and applied as the
+/// host's `Ready` event does, and the first full draw of its tail. Hidden window, never
+/// shown or focused. Process start to window and the agent connection are not included.
+#[test]
+#[cfg(windows)]
+#[ignore = "Startup timing; hidden window; requires a fresh FORGE_PERF_DIR and no host"]
+fn native_large_profile_startup_is_fast() -> Result<()> {
+    use std::time::Instant;
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    let runs = std::env::var("FORGE_STARTUP_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(12usize);
+    let output = PathBuf::from(
+        std::env::var_os("FORGE_PERF_DIR")
+            .ok_or_else(|| anyhow::anyhow!("FORGE_PERF_DIR is required"))?,
+    );
+    anyhow::ensure!(
+        output.is_absolute() && !output.exists(),
+        "Use a fresh absolute fixture directory"
+    );
+    let reference = output.join("reference.png");
+    std::fs::create_dir_all(&output)?;
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("design/materials/mare-glass.png"),
+        &reference,
+    )?;
+    let profile = |name: &str, conversations: usize| -> Result<PathBuf> {
+        let data = output.join(name);
+        let store = Store::open(&data.join("state.db"))?;
+        for c in 0..conversations {
+            let root = data.join(format!("project-{c}"));
+            std::fs::create_dir_all(&root)?;
+            store.create(&root, &format!("Creation {c}"))?;
+        }
+        Ok(data)
+    };
+    let (large, empty) = (profile("large", 200)?, profile("empty", 1)?);
+    // The most recent conversation: 1,000 turns (2,000 messages), some replies ~14 KB of
+    // markdown with a code block, one image on every 25th prompt.
+    let long = |i: usize| {
+        let mut text = format!("## Reply {i}\n\n");
+        for p in 0..80 {
+            text += &format!(
+                "Paragraph {p} of reply {i}: a **creation** being revised, with `code` and a [link](https://example.com), long enough to wrap over several lines.\n\n"
+            );
+        }
+        text + "```rust\nlet value = compute();\n```\n"
+    };
+    let image = reference.to_string_lossy().into_owned();
+    let turns: Vec<Value> = (0..1000)
+        .map(|t| {
+            let mut prompt = vec![json!({"type":"text","text":format!("Please revise part {t}.")})];
+            if t % 25 == 0 {
+                prompt.push(json!({"type":"localImage","path":image}));
+            }
+            let reply = if t % 20 == 19 {
+                long(t)
+            } else {
+                format!("Message **{t}**: a creation being revised.\n\n- point\n- another")
+            };
+            json!({"status":"completed","itemsView":"full","items":[
+                {"type":"userMessage","id":format!("u{t}"),"content":prompt},
+                {"type":"agentMessage","id":format!("a{t}"),"text":reply}]})
+        })
+        .collect();
+    let runtime = Arc::new(tokio::runtime::Runtime::new()?);
+    let outcome = Arc::new(std::sync::Mutex::new(Err::<(), String>(
+        "Startup check did not finish".into(),
+    )));
+    let observed = outcome.clone();
+    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
+        gpui_kit::init(cx);
+        // The app quits when its last window closes; this hidden one keeps it alive between runs.
+        let _anchor = gpui_kit::open_window(WindowOptions { show: false, focus: false, ..Default::default() }, cx, |_, cx| cx.new(|_| gpui::Empty)).unwrap();
+        cx.spawn(async move |cx| {
+            let check = async {
+                let mut results: std::collections::BTreeMap<&str, Vec<Value>> = Default::default();
+                // Run 0 pays the process's one-time renderer and font setup and is not reported.
+                for run in 0..=runs {
+                    let order = if run % 2 == 0 { ["large", "empty"] } else { ["empty", "large"] };
+                    for kind in if run == 0 { ["empty", "empty"] } else { order } {
+                        let data = if kind == "large" { large.clone() } else { empty.clone() };
+                        let start = Instant::now();
+                        let store = Arc::new(Store::open(&data.join("state.db")).map_err(|e| e.to_string())?);
+                        let works = store.list().map_err(|e| e.to_string())?;
+                        let store_ms = start.elapsed().as_secs_f64() * 1000.;
+                        let step = Instant::now();
+                        let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions {
+                            show: false, focus: false,
+                            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(850.))))),
+                            ..Default::default()
+                        }, cx, |window, cx| cx.new(|cx| Forge::new(data, store, runtime.clone(), window, cx)))).map_err(|e| e.to_string())?;
+                        let window_ms = step.elapsed().as_secs_f64() * 1000.;
+                        let step = Instant::now();
+                        let history = if kind == "large" && works.len() == 200 {
+                            forge_desktop::history::messages_from_turns(&turns).map_err(|e| e.to_string())?
+                        } else { vec![] };
+                        let parse_ms = step.elapsed().as_secs_f64() * 1000.;
+                        let tail = history.last().map_or(0, |m| m.text.len());
+                        let step = Instant::now();
+                        let (hwnd, apply_ms, draw_ms) = handle.update(cx, |_, window, cx| {
+                            view.update(cx, |this, cx| {
+                                let (tx, rx) = mpsc::channel();
+                                let _ = tx.send(Event::Ready { thread: "startup".into(), messages: history });
+                                this.rx = Some(rx);
+                                this.poll();
+                                this.publish(cx);
+                            });
+                            let apply_ms = step.elapsed().as_secs_f64() * 1000.;
+                            let draw = Instant::now();
+                            window.draw(cx).clear(cx);
+                            (hwnd_of(window), apply_ms, draw.elapsed().as_secs_f64() * 1000.)
+                        }).map_err(|e| e.to_string())?;
+                        let draw_start = Instant::now() - Duration::from_secs_f64(draw_ms / 1000.);
+                        let conversation = view.read_with(cx, |this, _| this.panes.as_ref().map(|p| p.conversation.clone())).ok_or("No conversation pane")?;
+                        let mut presented = None;
+                        while step.elapsed() < Duration::from_secs(5) {
+                            if let Some(at) = conversation.read_with(cx, |c, _| c.drawn) && at > draw_start {
+                                presented = Some(at);
+                                break;
+                            }
+                            cx.background_executor().timer(Duration::from_millis(1)).await;
+                        }
+                        let presented_ms = presented.map_or(f64::NAN, |at| (at - start).as_secs_f64() * 1000.);
+                        let shown = conversation.read_with(cx, |c, _| c.rendered.map_or(0, |r| r.1));
+                        if shown != tail { return Err(format!("{kind}: first draw showed {shown} bytes of the tail, expected {tail}")); }
+                        // SAFETY: reads this test's own window state.
+                        if unsafe { IsWindowVisible(hwnd) }.as_bool() || own_window_is_foreground() {
+                            return Err(format!("{kind}: the measured window became visible or took focus"));
+                        }
+                        let total_ms = start.elapsed().as_secs_f64() * 1000.;
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        cx.background_executor().timer(Duration::from_millis(150)).await;
+                        if run > 0 {
+                            results.entry(kind).or_default().push(json!({
+                                "store_open_and_list_ms": store_ms, "window_and_forge_new_ms": window_ms,
+                                "history_parse_ms": parse_ms, "history_apply_ms": apply_ms,
+                                "first_draw_ms": draw_ms, "presented_ms": presented_ms, "total_ms": total_ms,
+                            }));
+                        }
+                    }
+                }
+                let summary: serde_json::Map<String, Value> = results.iter().map(|(kind, rows)| {
+                    let stat = |key: &str| median_max(&rows.iter().map(|r| r[key].as_f64().unwrap_or(f64::NAN)).collect::<Vec<_>>());
+                    ((*kind).to_string(), json!({
+                        "n": rows.len(), "store_open_and_list_ms": stat("store_open_and_list_ms"),
+                        "window_and_forge_new_ms": stat("window_and_forge_new_ms"), "history_parse_ms": stat("history_parse_ms"),
+                        "history_apply_ms": stat("history_apply_ms"), "first_draw_ms": stat("first_draw_ms"),
+                        "presented_ms": stat("presented_ms"), "total_ms": stat("total_ms"), "runs": rows,
+                    }))
+                }).collect();
+                let metrics = json!({
+                    "scope": "Hidden 1280x850 window, never shown or focused, optimized test binary. Per run: Store::open + list on a warm database, open_window + Forge::new, history parsed from 1,000 turns and applied as the host's Ready event, first full draw of the tail, presented. Excludes process start to window, the agent host and thread resume. 200 conversations, last one 2,000 messages with long replies and 40 images, against one empty conversation; interleaved, run 0 unreported.",
+                    "profiles": summary,
+                });
+                std::fs::write(output.join("metrics.json"), serde_json::to_vec_pretty(&metrics).unwrap()).map_err(|e| e.to_string())?;
+                eprintln!("{metrics}");
+                Ok(())
+            }.await;
+            *outcome.lock().unwrap() = check;
+            cx.update(|cx| cx.quit());
+        }).detach();
+    });
+    observed
+        .lock()
+        .unwrap()
+        .clone()
+        .map_err(|e| anyhow::anyhow!(e))
+}
+
+/// Preview latency: an HTML deliverable opened to WebView2 content ready, and a file save
+/// to the refreshed content, as the page itself reports it. Hidden window, never shown.
+#[test]
+#[cfg(windows)]
+#[ignore = "Preview latency; hidden window; requires a fresh FORGE_PERF_DIR and no host"]
+fn native_preview_latency_is_fast() -> Result<()> {
+    use std::time::Instant;
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    configure_native_renderer();
+    let runs = std::env::var("FORGE_PREVIEW_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8usize);
+    let output = PathBuf::from(
+        std::env::var_os("FORGE_PERF_DIR")
+            .ok_or_else(|| anyhow::anyhow!("FORGE_PERF_DIR is required"))?,
+    );
+    anyhow::ensure!(
+        output.is_absolute() && !output.exists(),
+        "Use a fresh absolute fixture directory"
+    );
+    std::fs::create_dir_all(&output)?;
+    let runtime = Arc::new(tokio::runtime::Runtime::new()?);
+    let outcome = Arc::new(std::sync::Mutex::new(Err::<(), String>(
+        "Preview latency check did not finish".into(),
+    )));
+    let observed = outcome.clone();
+    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
+        gpui_kit::init(cx);
+        // The app quits when its last window closes; this hidden one keeps it alive between runs.
+        let _anchor = gpui_kit::open_window(WindowOptions { show: false, focus: false, ..Default::default() }, cx, |_, cx| cx.new(|_| gpui::Empty)).unwrap();
+        cx.spawn(async move |cx| {
+            let check = async {
+                let (mut opened, mut refreshed) = (vec![], vec![]);
+                for run in 0..runs {
+                    let data = output.join(format!("data-{run}"));
+                    let project = output.join(format!("project-{run}"));
+                    std::fs::create_dir_all(&project).map_err(|e| e.to_string())?;
+                    let html = project.join("index.html");
+                    let page = |text: &str| format!("<!doctype html><title>Ready</title><h1>{text}</h1><script>document.title='Running'</script>");
+                    std::fs::write(&html, page("First")).map_err(|e| e.to_string())?;
+                    let store = Arc::new(Store::open(&data.join("state.db")).map_err(|e| e.to_string())?);
+                    store.create(&project, "Preview latency").map_err(|e| e.to_string())?;
+                    let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions {
+                        show: false, focus: false,
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1600.), px(1000.))))),
+                        ..Default::default()
+                    }, cx, |window, cx| cx.new(|cx| Forge::new(data, store, runtime.clone(), window, cx)))).map_err(|e| e.to_string())?;
+                    handle.update(cx, |_, window, cx| {
+                        window.resize(size(px(1600.), px(1000.)));
+                        window.bounds_changed(cx);
+                        window.draw(cx).clear(cx);
+                    }).map_err(|e| e.to_string())?;
+                    // Draws as the compositor would, asks the page what it shows, and returns when it is `expected`.
+                    let until_shown = async |cx: &mut AsyncApp, expected: &str, since: Instant| -> Result<f64, String> {
+                        while since.elapsed() < Duration::from_secs(10) {
+                            let (tx, rx) = mpsc::channel();
+                            handle.update(cx, |_, window, cx| {
+                                window.draw(cx).clear(cx);
+                                if let preview::Content::Error(message) = &view.read(cx).preview(cx).content { panic!("{message}"); }
+                                if let Some(browser) = &view.read(cx).preview(cx).browser {
+                                    let _ = browser.read(cx).evaluate_script_with_callback(
+                                        "document.querySelector('h1')?.textContent + '|' + document.title",
+                                        move |value| { let _ = tx.send((value, Instant::now())); },
+                                    );
+                                }
+                            }).map_err(|e| e.to_string())?;
+                            cx.background_executor().timer(Duration::from_millis(8)).await;
+                            if let Ok((value, at)) = rx.try_recv() && value.trim_matches('"') == format!("{expected}|Running") {
+                                return Ok((at - since).as_secs_f64() * 1000.);
+                            }
+                        }
+                        Err(format!("The preview never showed {expected}"))
+                    };
+                    let t0 = Instant::now();
+                    handle.update(cx, |_, _, cx| view.update(cx, |this, cx| this.open_reference(&html.to_string_lossy(), cx))).map_err(|e| e.to_string())?;
+                    let open_ms = until_shown(cx, "First", t0).await?;
+                    // A person saves later than the 600 ms refresh spacing.
+                    cx.background_executor().timer(Duration::from_millis(800)).await;
+                    let t1 = Instant::now();
+                    std::fs::write(&html, page("Revised")).map_err(|e| e.to_string())?;
+                    let refresh_ms = until_shown(cx, "Revised", t1).await?;
+                    let probe = handle.update(cx, |_, window, cx| {
+                        use wry::WebViewExtWindows;
+                        let browser = view.read(cx).preview(cx).browser.as_ref().unwrap().read(cx);
+                        let mut child = windows::Win32::Foundation::HWND::default();
+                        // SAFETY: test-only probe of this window and its preview child.
+                        unsafe {
+                            browser.controller().ParentWindow(&raw mut child).ok();
+                            (IsWindowVisible(hwnd_of(window)).as_bool(), IsWindowVisible(child).as_bool(), own_window_is_foreground())
+                        }
+                    }).map_err(|e| e.to_string())?;
+                    if probe != (false, false, false) { return Err(format!("The preview window became visible or took focus (window, child, foreground changed): {probe:?}")); }
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    cx.background_executor().timer(Duration::from_millis(300)).await;
+                    opened.push(open_ms);
+                    refreshed.push(refresh_ms);
+                }
+                let metrics = json!({
+                    "scope": "Hidden 1600x1000 window, never shown or focused, optimized test binary, a new window and WebView2 per run in one process (run 0 also creates the WebView2 environment). Open: open_reference of an existing HTML file to the page reporting its heading and script-set title. Refresh: file save (800 ms after open) to the page reporting the new heading, through the file watcher, the 600 ms refresh spacing and a reload. Sampled every ~8 ms.",
+                    "open_ms": median_max(&opened), "refresh_ms": median_max(&refreshed),
+                    "open_runs": opened, "refresh_runs": refreshed,
+                });
+                std::fs::write(output.join("metrics.json"), serde_json::to_vec_pretty(&metrics).unwrap()).map_err(|e| e.to_string())?;
+                eprintln!("{metrics}");
+                Ok(())
+            }.await;
+            *outcome.lock().unwrap() = check;
+            cx.update(|cx| cx.quit());
+        }).detach();
+    });
+    observed
+        .lock()
+        .unwrap()
+        .clone()
+        .map_err(|e| anyhow::anyhow!(e))
+}
