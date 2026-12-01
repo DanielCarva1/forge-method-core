@@ -178,6 +178,16 @@ held every event applied before return, and hidden CPU and frames. The window is
 tool window that is never activated, so it does not touch the desktop; it is not a real Alt+Tab
 (no restore animation, and an off-screen window may present differently). Budget numbers: optimized.
 
+`Startup` times the app's own startup path in a hidden window that is never shown or focused:
+Store open and list (200 conversations), `Forge::new`, the last conversation's 2,000 messages
+(long replies, images) parsed and applied as the host's `Ready` event does, and the first full
+draw of its tail, against an empty profile (`FORGE_STARTUP_RUNS`, interleaved). Process start to
+window (see `measure-desktop.ps1`) and the agent connection are not included.
+`PreviewLatency` times an HTML deliverable from open to WebView2 content ready and from a file
+save to the refreshed content, in a hidden window (`FORGE_PREVIEW_RUNS`; the first run also
+creates the WebView2 environment). Both fail if their window becomes visible or takes focus.
+Budget numbers: optimized.
+
 Draw times are CPU dispatch, not GPU presentation.
 
 Compare against the previous report before and after a change. Concurrent
