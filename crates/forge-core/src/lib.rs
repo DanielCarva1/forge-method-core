@@ -245,12 +245,16 @@ impl Store {
         Some(Self::write_draft(&mut conn, id, text.to_owned()))
     }
 
+    /// A draft write never runs the WAL checkpoint: its disk flush took up to 400 ms
+    /// on the UI thread every ~1,000 drafts. The next fully synced write checkpoints.
     fn write_draft(conn: &mut Connection, id: &str, text: String) -> Result<()> {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "wal_autocheckpoint", 0)?;
         let saved = Self::write_session(conn, id, |s| {
             s.draft = text;
             Ok(())
         });
+        conn.pragma_update(None, "wal_autocheckpoint", 1000)?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         saved
     }
@@ -334,6 +338,12 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "synchronous", |r| r.get(0))?;
         assert_eq!(sync, 2, "FULL must be restored after a draft save");
+        let checkpoint: u32 = store
+            .0
+            .lock()
+            .unwrap()
+            .pragma_query_value(None, "wal_autocheckpoint", |r| r.get(0))?;
+        assert_eq!(checkpoint, 1000, "Other writes must still checkpoint the WAL");
         Ok(())
     }
     #[test]
