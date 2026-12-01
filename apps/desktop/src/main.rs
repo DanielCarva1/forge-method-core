@@ -107,10 +107,7 @@ impl Forge {
             if matches!(event, InputEvent::Change) {
                 let text = input.read(cx).value().to_string();
                 if let Some(work) = &this.work
-                    && let Err(e) = this.store.update_session(&work.id, |s| {
-                        s.draft = text;
-                        Ok(())
-                    })
+                    && let Err(e) = this.store.save_draft(&work.id, text)
                 {
                     this.error = Some(tf!("Draft not saved: {e}", "Rascunho não salvo: {e}"));
                 }

@@ -220,6 +220,28 @@ impl Store {
         change: impl FnOnce(&mut Session) -> Result<()>,
     ) -> Result<()> {
         let mut conn = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::write_session(&mut conn, id, change)
+    }
+
+    /// Per-keystroke draft save without waiting for the disk flush, which stalled
+    /// typing for hundreds of ms under disk load. An app crash keeps the draft; an
+    /// OS crash may lose the last keystrokes. Every other write stays fully synced.
+    pub fn save_draft(&self, id: &str, text: String) -> Result<()> {
+        let mut conn = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        let saved = Self::write_session(&mut conn, id, |s| {
+            s.draft = text;
+            Ok(())
+        });
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        saved
+    }
+
+    fn write_session(
+        conn: &mut Connection,
+        id: &str,
+        change: impl FnOnce(&mut Session) -> Result<()>,
+    ) -> Result<()> {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let value: Option<String> = tx
             .query_row("SELECT body FROM session WHERE id=?1", [id], |r| r.get(0))
@@ -281,6 +303,21 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn draft_saves_skip_the_flush_but_other_writes_stay_fully_synced() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("state.db"))?;
+        let work = store.create(dir.path(), "Poem")?;
+        store.save_draft(&work.id, "First line".into())?;
+        assert_eq!(store.session(&work.id)?.draft, "First line");
+        let sync: u32 = store
+            .0
+            .lock()
+            .unwrap()
+            .pragma_query_value(None, "synchronous", |r| r.get(0))?;
+        assert_eq!(sync, 2, "FULL must be restored after a draft save");
+        Ok(())
+    }
     #[test]
     fn reopening_folder_preserves_work_and_unchanged_agreement_preserves_delivery() -> Result<()> {
         let dir = tempfile::tempdir()?;
