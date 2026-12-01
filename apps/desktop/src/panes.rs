@@ -65,6 +65,7 @@ pub(super) struct Conversation {
     pub question_id: Option<String>,
     /// List rows: a message and the part of its text shown.
     pub rows: Vec<(Arc<Message>, std::ops::Range<usize>)>,
+    pub thumbnails: Entity<media::Thumbnails>,
     #[cfg(test)]
     pub renders: usize,
 }
@@ -124,6 +125,8 @@ pub(super) struct ResultPane {
     pub activity: activity::Activity,
     pub activity_waiting: bool,
     pub activity_expanded: bool,
+    /// The previewed image last drawn, released from the GPU atlas once replaced.
+    pub shown_image: Option<Arc<RenderImage>>,
     #[cfg(test)]
     pub renders: usize,
 }
@@ -152,6 +155,7 @@ impl ResultPane {
             activity: app.activity.clone(),
             activity_waiting: false,
             activity_expanded: false,
+            shown_image: None,
             #[cfg(test)]
             renders: 0,
         }
@@ -177,7 +181,7 @@ impl Panes {
     pub fn new(app: &Forge, cx: &mut Context<Forge>) -> Self {
         let owner = Owner(cx.entity().downgrade());
         Self {
-            conversation: cx.new(|_| Conversation {
+            conversation: cx.new(|cx| Conversation {
                 owner: owner.clone(),
                 state: app.conversation_model(),
                 input: app.input.clone(),
@@ -185,6 +189,7 @@ impl Panes {
                 answers: vec![],
                 question_id: None,
                 rows: vec![],
+                thumbnails: cx.new(media::Thumbnails::new),
                 #[cfg(test)]
                 renders: 0,
             }),

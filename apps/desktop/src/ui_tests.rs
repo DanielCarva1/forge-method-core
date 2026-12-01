@@ -569,33 +569,22 @@ fn embedded_history_image_renders_and_opens_without_http(cx: &mut TestAppContext
     }));
     visual.run_until_parked();
     visual.update(|window, cx| window.draw(cx).clear(cx));
+    let thumbnails = visual.update(|_, cx| view.read(cx).panes.as_ref().unwrap().conversation.read(cx).thumbnails.clone());
+    let shown = size(px(280.), px(190.));
     assert!(
-        matches!(
-            media::conversation_image(&reference),
-            ImageSource::Custom(_)
-        ),
+        matches!(media::chat_image(&reference, &thumbnails, shown), ImageSource::Custom(_)),
         "Embedded image was routed to HTTP"
     );
-    let source: Arc<str> = reference.clone().into();
-    visual.update(|_, cx| {
-        let _ = cx.fetch_asset::<media::EmbeddedImage>(&source);
-    });
+    let thumbnail = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| thumbnails.update(cx, |t, cx| t.get(&reference, shown, window, cx)))
+    };
+    let _ = thumbnail(visual);
     visual.run_until_parked();
+    let image = thumbnail(visual).expect("Image decode completed").unwrap();
+    assert_eq!(image.size(0), size(DevicePixels(2), DevicePixels(3)));
+    assert_eq!(&image.as_bytes(0).unwrap()[..4], &[10, 30, 230, 255]);
+    assert_eq!(image.id, thumbnail(visual).unwrap().unwrap().id, "Repaint reuses the decoded thumbnail");
     visual.update(|_, cx| {
-        let image = cx
-            .fetch_asset::<media::EmbeddedImage>(&source)
-            .expect("Image decode completed")
-            .unwrap();
-        assert_eq!(image.size(0), size(DevicePixels(2), DevicePixels(3)));
-        assert_eq!(&image.as_bytes(0).unwrap()[..4], &[10, 30, 230, 255]);
-        assert_eq!(
-            image.id,
-            cx.fetch_asset::<media::EmbeddedImage>(&source)
-                .unwrap()
-                .unwrap()
-                .id,
-            "Repaint reuses the decoded asset"
-        );
         let preview = view.read(cx);
         assert_eq!(preview.preview(cx).title, "Image from the conversation");
         assert!(matches!(

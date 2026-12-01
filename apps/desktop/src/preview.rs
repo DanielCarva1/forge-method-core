@@ -10,7 +10,7 @@ pub(super) enum Content {
     #[default]
     Empty,
     Loading,
-    Image(Arc<Image>),
+    Image(Arc<RenderImage>),
     Text(SharedString),
     Web,
     External,
@@ -459,9 +459,13 @@ impl panes::ResultPane {
         self.preview.loading.store(true, Ordering::Relaxed);
         let request = uuid::Uuid::new_v4();
         self.preview.request = request;
+        // Decoded here rather than by gpui's asset cache, which would keep every
+        // previewed image for the whole session.
+        let renderer = cx.svg_renderer();
         let load = cx.background_executor().spawn(async move {
             if reference.starts_with("data:") {
-                return Ok((None, Content::Image(media::embedded_image(&reference)?)));
+                let image = media::embedded_image(&reference)?.to_image_data(renderer)?;
+                return Ok((None, Content::Image(image)));
             }
             let target = Target::resolve(&root, &reference)?;
             let content = match &target {
@@ -481,7 +485,7 @@ impl panes::ResultPane {
                             "Formato de imagem não suportado"
                         ))
                     })?;
-                    Content::Image(Arc::new(Image::from_bytes(format, bytes)))
+                    Content::Image(Image::from_bytes(format, bytes).to_image_data(renderer)?)
                 }
                 Target::Text(path) => Content::Text(artifacts::read_text(path)?.into()),
                 Target::Web { .. } => Content::Web,

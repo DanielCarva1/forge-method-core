@@ -38,36 +38,96 @@ pub(super) fn embedded_image(reference: &str) -> Result<Arc<Image>> {
     Ok(Arc::new(Image::from_bytes(format, bytes)))
 }
 
-pub(super) struct EmbeddedImage;
+type Loaded = Result<Arc<RenderImage>, ImageCacheError>;
+type Key = (u64, Option<std::time::SystemTime>, u32, u32);
 
-impl Asset for EmbeddedImage {
-    type Source = Arc<str>;
-    type Output = Result<Arc<RenderImage>, ImageCacheError>;
+/// Chat images decoded once, in the background, at the size they are drawn.
+/// gpui's own asset cache would keep each one decoded at full size (and in the
+/// GPU atlas) for the whole session; this keeps only recent small bitmaps.
+pub(super) struct Thumbnails {
+    this: WeakEntity<Self>,
+    /// Least recently drawn first; `None` while decoding.
+    entries: VecDeque<(Key, Option<Loaded>)>,
+}
 
-    fn load(
-        source: Self::Source,
-        cx: &mut App,
-    ) -> impl Future<Output = Self::Output> + Send + 'static {
-        let renderer = cx.svg_renderer();
-        async move {
-            embedded_image(&source)?
-                .to_image_data(renderer)
-                .map_err(Into::into)
+impl Thumbnails {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        Self { this: cx.weak_entity(), entries: VecDeque::new() }
+    }
+
+    pub fn get(&mut self, reference: &str, size: Size<Pixels>, window: &Window, cx: &mut App) -> Option<Loaded> {
+        const KEEP: usize = 48;
+        // Clamped to a positive texture size before the cast.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let device = |p: Pixels| (f32::from(p) * window.scale_factor()).ceil().clamp(1., 16384.) as u32;
+        let (width, height) = (device(size.width), device(size.height));
+        let modified = (!reference.starts_with("data:"))
+            .then(|| std::fs::metadata(reference).and_then(|m| m.modified()).ok())
+            .flatten();
+        let key = (hash(&reference), modified, width, height);
+        if let Some(index) = self.entries.iter().position(|(k, _)| *k == key) {
+            let entry = self.entries.remove(index)?;
+            let image = entry.1.clone();
+            self.entries.push_back(entry);
+            return image;
         }
+        let (this, view, source, loading) = (self.this.clone(), window.current_view(), reference.to_owned(), key);
+        let decoded = cx.background_executor().spawn(async move { thumbnail(&source, width, height) });
+        cx.spawn(async move |cx| {
+            let image = decoded.await.map_err(Into::into);
+            let _ = this.update(cx, |this, cx| {
+                if let Some(entry) = this.entries.iter_mut().find(|(k, _)| *k == loading) {
+                    entry.1 = Some(image);
+                    App::notify(cx, view);
+                }
+            });
+        })
+        .detach();
+        self.entries.push_back((key, None));
+        while self.entries.len() > KEEP {
+            if let Some((_, Some(Ok(old)))) = self.entries.pop_front() {
+                // After this frame, which may still draw it.
+                cx.defer(move |cx| cx.drop_image(old, None));
+            }
+        }
+        None
     }
 }
 
-pub(super) fn conversation_image(reference: &str) -> ImageSource {
-    if reference.starts_with("data:") {
-        let source: Arc<str> = reference.into();
-        ImageSource::Custom(Arc::new(move |window, cx| {
-            window.use_asset::<EmbeddedImage>(&source, cx)
-        }))
-    } else if reference.starts_with("https://") || reference.starts_with("http://") {
-        reference.to_owned().into()
-    } else {
-        PathBuf::from(reference).into()
+/// A chat image drawn from a thumbnail no larger than `size` (logical pixels).
+pub(super) fn chat_image(reference: &str, thumbnails: &Entity<Thumbnails>, size: Size<Pixels>) -> ImageSource {
+    if reference.starts_with("https://") || reference.starts_with("http://") {
+        return reference.to_owned().into();
     }
+    let (reference, thumbnails) = (reference.to_owned(), thumbnails.clone());
+    ImageSource::Custom(Arc::new(move |window, cx| {
+        thumbnails.update(cx, |thumbnails, cx| thumbnails.get(&reference, size, window, cx))
+    }))
+}
+
+/// Decodes a file or `data:` image, scaled down (keeping its aspect) to fit
+/// `width` x `height` device pixels. Animated images keep their first frame.
+pub(super) fn thumbnail(reference: &str, width: u32, height: u32) -> Result<Arc<RenderImage>> {
+    use image::ImageDecoder as _;
+    let bytes = if reference.starts_with("data:") {
+        embedded_image(reference)?.bytes.clone()
+    } else {
+        std::fs::read(reference)?
+    };
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()?
+        .into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let mut image = image::DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    if image.width() > width || image.height() > height {
+        image = image.resize(width, height, image::imageops::FilterType::Triangle);
+    }
+    let mut data = image.into_rgba8();
+    for pixel in data.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2); // gpui draws BGRA
+    }
+    Ok(Arc::new(RenderImage::new(vec![image::Frame::new(data)])))
 }
 
 enum Source {

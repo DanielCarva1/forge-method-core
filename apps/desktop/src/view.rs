@@ -757,6 +757,14 @@ impl Render for ResultPane {
         let dark = appearance::is_dark(&self.appearance, cx);
         let muted = cx.theme().muted_foreground;
         self.prepare_browser(window, cx);
+        let image = match &self.preview.content {
+            preview::Content::Image(image) => Some(image.clone()),
+            _ => None,
+        };
+        if let Some(old) = self.shown_image.take_if(|old| image.as_ref().is_none_or(|new| !Arc::ptr_eq(old, new))) {
+            cx.drop_image(old, Some(window));
+        }
+        self.shown_image = image;
         let owner = cx.entity().downgrade();
         let preview_ink = if dark {
             rgb(0xe8ede6).into()
@@ -770,7 +778,7 @@ impl Render for ResultPane {
             .min_h_0()
             .overflow_y_scroll()
             .child(if let preview::Content::Image(image) = &self.preview.content {
-                div().size_full().p_3().child(img(image.clone()).size_full().object_fit(ObjectFit::Contain))
+                div().size_full().p_3().child(img(ImageSource::Render(image.clone())).size_full().object_fit(ObjectFit::Contain))
             } else if let preview::Content::Text(content) = &self.preview.content {
                 div().p_5().child(
                     TextView::markdown("artifact-preview", content.clone()).selectable(true)
@@ -1115,7 +1123,7 @@ impl Conversation {
         let mut message_images = div().flex().flex_wrap().gap_2();
         for (i, path) in message.images.iter().enumerate() {
             let target = path.clone();
-            let source = media::conversation_image(path);
+            let source = media::chat_image(path, &self.thumbnails, size(px(280.), px(190.)));
             message_images = message_images.child(
                 div()
                     .id((SharedString::from(format!("image-{}", message.id)), i))
@@ -1209,7 +1217,7 @@ impl Conversation {
                 .to_string_lossy()
                 .to_string();
             let content = if is_image(path) {
-                img(PathBuf::from(path))
+                img(media::chat_image(path, &self.thumbnails, size(px(104.), px(72.))))
                     .w(px(104.))
                     .h(px(72.))
                     .object_fit(ObjectFit::Contain)
