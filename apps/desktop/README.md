@@ -8,6 +8,7 @@ through OpenCode support Anthropic, OpenRouter, DeepSeek and Moonshot/Kimi.
 
 ## Build and package
 
+Needs current stable Rust: GPUI 0.12 fails on 1.97, and 1.100 is tested.
 Use the existing target directory reported by Cargo metadata. On this machine it
 is `D:/forge-method-core-build-cache/main-target`; no per-task cache is needed.
 See [contributing](../../CONTRIBUTING.md) for focused checks.
