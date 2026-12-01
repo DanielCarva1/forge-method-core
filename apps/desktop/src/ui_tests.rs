@@ -721,7 +721,8 @@ fn long_reply_rows_select_across_their_boundary(cx: &mut TestAppContext) {
     visual.update(|_, cx| {
         view.update(cx, |this, cx| {
             this.ready = true;
-            let text = format!("{}\n\nOmega end.", "word ".repeat(900));
+            // Short lines: the rows split at the blank line, not inside a long line.
+            let text = format!("{}\nOmega end.", "word\n".repeat(900));
             this.messages = vec![Arc::new(Message {
                 id: "reply".into(),
                 role: Role::Agent,
