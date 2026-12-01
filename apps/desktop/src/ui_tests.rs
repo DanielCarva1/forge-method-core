@@ -669,7 +669,12 @@ fn long_conversation_keeps_tail_and_can_scroll_back(cx: &mut TestAppContext) {
                 item_ix: 0,
                 offset_in_item: px(0.),
             });
-            cx.notify();
+            // The conversation is a cached pane: only its own notify redraws the list.
+            this.panes
+                .as_ref()
+                .unwrap()
+                .conversation
+                .update(cx, |_, cx| cx.notify());
         })
     });
     visual.run_until_parked();
@@ -680,7 +685,7 @@ fn long_conversation_keeps_tail_and_can_scroll_back(cx: &mut TestAppContext) {
     );
     visual.update(|_,cx| view.update(cx, |this,cx| {
         this.protocol_event(&json!({"method":"item/agentMessage/delta","params":{"itemId":"m1999","delta":"More text streamed at the end."}}));
-        cx.notify();
+        this.publish(cx);
     }));
     visual.run_until_parked();
     visual.update(|window, cx| window.draw(cx).clear(cx));
