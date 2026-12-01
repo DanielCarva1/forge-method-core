@@ -1,7 +1,7 @@
 #requires -Version 7.0
 [CmdletBinding()]
 param(
-    [ValidateSet('Independent', 'Layout', 'Conversation', 'Models', 'Activity', 'Connection', 'Providers', 'Preview', 'Journey', 'LiveJourney', 'Recovery', 'Performance', 'Streaming')]
+    [ValidateSet('Independent', 'Layout', 'Conversation', 'Models', 'Activity', 'Connection', 'Providers', 'Preview', 'Journey', 'LiveJourney', 'Recovery', 'Performance', 'Streaming', 'LongSession')]
     [string[]]$Area = @('Independent', 'Layout', 'Conversation', 'Models', 'Activity', 'Connection', 'Providers', 'Preview', 'Journey', 'Recovery'),
     [ValidateRange(10, 600)][int]$TimeoutSeconds = 120,
     [switch]$Online
@@ -23,6 +23,7 @@ $checks = [ordered]@{
     Recovery = 'recovery_tests::connection_loss_and_interrupted_send_do_not_replay'
     Performance = 'ui_tests::native_history_and_import_keep_input_responsive'
     Streaming = 'ui_tests::native_streaming_reply_keeps_input_responsive'
+    LongSession = 'ui_tests::native_long_session_keeps_memory_and_input_flat'
 }
 $selected = @($Area | Select-Object -Unique)
 if (-not $IsWindows) { throw 'The desktop automation runner currently requires Windows.' }
@@ -120,10 +121,10 @@ try {
     foreach ($name in $selected) {
         Write-Host "Testing $name..."
         $arguments = @($checks[$name], '--exact', '--nocapture', '--test-threads=1', '--color=never')
-        if ($name -in @('Preview', 'Journey', 'LiveJourney', 'Recovery', 'Providers', 'Performance', 'Streaming')) { $arguments += '--ignored' }
+        if ($name -in @('Preview', 'Journey', 'LiveJourney', 'Recovery', 'Providers', 'Performance', 'Streaming', 'LongSession')) { $arguments += '--ignored' }
         $savedLive = [Environment]::GetEnvironmentVariable('FORGE_LIVE_JOURNEY', 'Process')
         $savedPerf = [Environment]::GetEnvironmentVariable('FORGE_PERF_DIR', 'Process')
-        $measured = $name -in @('Performance', 'Streaming')
+        $measured = $name -in @('Performance', 'Streaming', 'LongSession')
         try {
             [Environment]::SetEnvironmentVariable('FORGE_LIVE_JOURNEY', $(if ($name -eq 'LiveJourney') { '1' } else { $null }), 'Process')
             [Environment]::SetEnvironmentVariable('FORGE_PERF_DIR', $(if ($measured) { Join-Path $scratch $name.ToLower() } else { $null }), 'Process')

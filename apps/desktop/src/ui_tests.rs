@@ -896,25 +896,31 @@ fn native_history_and_import_keep_input_responsive() -> Result<()> {
         .map_err(|e| anyhow::anyhow!(e))
 }
 
-/// Counts heap allocations so streaming measurements can report allocation pressure.
+/// Counts heap allocations so streaming measurements can report allocation pressure,
+/// and live heap bytes so the long-session check can see retained Rust memory.
 struct CountingAlloc;
 static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 static ALLOCATED_BYTES: AtomicU64 = AtomicU64::new(0);
+static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 // SAFETY: every call forwards unchanged to the system allocator.
 unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         ALLOCATIONS.fetch_add(1, Relaxed);
         ALLOCATED_BYTES.fetch_add(layout.size() as u64, Relaxed);
+        LIVE_BYTES.fetch_add(layout.size() as u64, Relaxed);
         // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract.
         unsafe { std::alloc::System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        LIVE_BYTES.fetch_sub(layout.size() as u64, Relaxed);
         // SAFETY: `ptr` came from `System` with this layout.
         unsafe { std::alloc::System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
         ALLOCATIONS.fetch_add(1, Relaxed);
         ALLOCATED_BYTES.fetch_add(size as u64, Relaxed);
+        LIVE_BYTES.fetch_add(size as u64, Relaxed);
+        LIVE_BYTES.fetch_sub(layout.size() as u64, Relaxed);
         // SAFETY: the caller upholds `GlobalAlloc::realloc`'s contract.
         unsafe { std::alloc::System.realloc(ptr, layout, size) }
     }
@@ -1086,6 +1092,209 @@ fn native_streaming_reply_keeps_input_responsive() -> Result<()> {
         .unwrap()
         .clone()
         .map_err(|e| anyhow::anyhow!(e))
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "Compressed long-session memory and timing; requires a fresh FORGE_PERF_DIR and no host"]
+fn native_long_session_keeps_memory_and_input_flat() -> Result<()> {
+    use std::time::Instant;
+    #[repr(C)]
+    struct Counters {
+        cb: u32,
+        faults: u32,
+        sizes: [usize; 9],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn K32GetProcessMemoryInfo(process: isize, counters: *mut Counters, cb: u32) -> i32;
+    }
+    const MIB: f64 = 1_048_576.;
+    // (private bytes, working set) in MiB, from PROCESS_MEMORY_COUNTERS_EX.
+    let memory = || {
+        let mut c = Counters { cb: size_of::<Counters>() as u32, faults: 0, sizes: [0; 9] };
+        // SAFETY: -1 is the current-process pseudo-handle; `c` is a live local of `cb` bytes.
+        unsafe { K32GetProcessMemoryInfo(-1, &raw mut c, c.cb) };
+        (c.sizes[8] as f64 / MIB, c.sizes[1] as f64 / MIB)
+    };
+    let output = PathBuf::from(
+        std::env::var_os("FORGE_PERF_DIR")
+            .ok_or_else(|| anyhow::anyhow!("FORGE_PERF_DIR is required"))?,
+    );
+    anyhow::ensure!(output.is_absolute() && !output.exists(), "Use a fresh absolute fixture directory");
+    let data = output.join("profile");
+    std::fs::create_dir_all(&data)?;
+    let store = Arc::new(Store::open(&data.join("state.db"))?);
+    let (mut works, mut images) = (vec![], vec![]);
+    for c in 0..3 {
+        let project = output.join(format!("project-{c}"));
+        std::fs::create_dir_all(&project)?;
+        for i in 0..4 {
+            let image = project.join(format!("image-{i}.png"));
+            std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("design/materials/mare-glass.png"), &image)?;
+            images.push(image.to_string_lossy().into_owned());
+        }
+        works.push(store.create(&project, &format!("Conversation {c}"))?);
+    }
+    let runtime = Arc::new(tokio::runtime::Runtime::new()?);
+    // 300 turns over three conversations, switching every 15 turns; replies 0.3–12 KB.
+    const TURNS: usize = 300;
+    const SWITCH: usize = 15;
+    const CHECKPOINT: usize = 25;
+    const WARM_UP: usize = 50;
+    const SIZES: [usize; 6] = [300, 900, 1800, 3500, 6000, 12000];
+    let conversation = |t: usize| (t / SWITCH) % 3;
+    let reply = |t: usize| {
+        let mut text = String::new();
+        for n in 0.. {
+            if text.len() >= SIZES[t % 6] { break; }
+            text += &format!("## Step {t}.{n}\n\nTurn **{t}** revises `item {n}` and links [the result](https://example.com/{t}/{n}).\n\n- checked {n}\n- next\n\n```rust\nlet turn = {t};\n```\n\n");
+        }
+        text.truncate(SIZES[t % 6]);
+        text
+    };
+    let prompt = |t: usize| format!("Please revise part {t} and keep the earlier choices.");
+    let images: &'static [String] = images.leak();
+    let image = move |t: usize| t.is_multiple_of(5).then(|| images[conversation(t) * 4 + t / 5 % 4].clone());
+    // What the host returns on reconnect: this conversation's earlier turns.
+    let replay = move |c: usize, until: usize| -> Vec<Message> {
+        (0..until).filter(|&u| conversation(u) == c).flat_map(|u| [
+            Message { id: format!("u{u}"), role: Role::User, text: prompt(u), incomplete: false, images: vec![] },
+            Message { id: format!("a{u}"), role: Role::Agent, text: reply(u), incomplete: false, images: image(u).into_iter().collect() },
+        ]).collect()
+    };
+    let outcome = Arc::new(std::sync::Mutex::new(Err::<(), String>("Long-session check did not finish".into())));
+    let observed = outcome.clone();
+    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
+        gpui_kit::init(cx);
+        let (handle, view) = gpui_kit::open_window(WindowOptions {
+            show: false, focus: false,
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1600.), px(1000.))))),
+            ..Default::default()
+        }, cx, |window, cx| cx.new(|cx| Forge::new(data, store.clone(), runtime, window, cx))).unwrap();
+        handle.update(cx, |_, window, cx| {
+            window.resize(size(px(1600.), px(1000.)));
+            window.bounds_changed(cx);
+            view.update(cx, |this, cx| this.input.focus_handle(cx).focus(window, cx));
+            window.draw(cx).clear(cx);
+        }).unwrap();
+        cx.spawn(async move |cx| {
+            let check = async {
+                // The production poll: apply events, publish, optionally one keystroke, draw.
+                let frame = |cx: &mut AsyncApp, events: &[Value], key: bool| {
+                    let start = Instant::now();
+                    handle.update(cx, |_, window, cx| {
+                        view.update(cx, |this, cx| {
+                            for event in events { this.protocol_event(event); }
+                            this.publish(cx);
+                        });
+                        if key { window.dispatch_keystroke(Keystroke::parse("x").unwrap(), cx); }
+                        window.draw(cx).clear(cx);
+                    }).map_err(|e| e.to_string())?;
+                    Ok::<f64, String>(start.elapsed().as_secs_f64() * 1000.)
+                };
+                let median = |v: &mut Vec<f64>| { v.sort_by(f64::total_cmp); v.get(v.len() / 2).copied().unwrap_or(0.) };
+                let (mut checkpoints, mut batch_ms, mut key_ms, mut switch_ms) = (vec![], vec![], vec![], vec![]);
+                let (mut active, mut keystrokes, mut slow) = (usize::MAX, vec![], vec![]);
+                for t in 0..=TURNS {
+                    if t.is_multiple_of(CHECKPOINT) {
+                        cx.background_executor().timer(Duration::from_millis(150)).await;
+                        let (private, working) = memory();
+                        let (messages, text) = view.read_with(cx, |this, _| (this.messages.len(), this.messages.iter().map(|m| m.text.len()).sum::<usize>()));
+                        let transcript: usize = (0..t).map(|u| prompt(u).len() + reply(u).len()).sum();
+                        checkpoints.push(json!({
+                            "turn": t, "private_mib": private, "working_set_mib": working,
+                            "live_heap_mib": LIVE_BYTES.load(Relaxed) as f64 / MIB,
+                            "open_messages": messages, "open_text_kib": text as f64 / 1024., "session_text_kib": transcript as f64 / 1024.,
+                            "batch_ms_median": median(&mut batch_ms), "batch_ms_max": batch_ms.last().copied().unwrap_or(0.),
+                            "keystroke_ms_median": median(&mut key_ms), "keystroke_ms_max": key_ms.last().copied().unwrap_or(0.),
+                            "switch_ms_max": switch_ms.iter().copied().fold(0., f64::max),
+                        }));
+                        batch_ms.clear(); key_ms.clear(); switch_ms.clear();
+                    }
+                    if t == TURNS { break; }
+                    let c = conversation(t);
+                    if c != active {
+                        active = c;
+                        let (work, messages) = (works[c].clone(), replay(c, t));
+                        let start = Instant::now();
+                        handle.update(cx, |_, window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.select(work, window, cx);
+                                let (tx, rx) = mpsc::channel();
+                                let _ = tx.send(Event::Ready { thread: format!("thread-{c}"), messages });
+                                this.rx = Some(rx);
+                                this.poll();
+                                this.publish(cx);
+                            });
+                            window.draw(cx).clear(cx);
+                        }).map_err(|e| e.to_string())?;
+                        switch_ms.push(start.elapsed().as_secs_f64() * 1000.);
+                    }
+                    handle.update(cx, |_, window, cx| view.update(cx, |this, cx| this.input.update(cx, |s, cx| s.set_value("", window, cx)))).map_err(|e| e.to_string())?;
+                    frame(cx, &[
+                        json!({"method":"item/completed","params":{"item":{"type":"userMessage","id":format!("u{t}"),"content":[{"type":"text","text":prompt(t)}]}}}),
+                        json!({"method":"turn/started","params":{"turn":{"id":format!("turn-{t}")}}}),
+                    ], false)?;
+                    let root = &works[c].root;
+                    let tools = |method: &str| [
+                        json!({"method":method,"params":{"item":{"type":"commandExecution","id":format!("cmd-{t}"),"status":"completed","exitCode":0}}}),
+                        json!({"method":method,"params":{"item":{"type":"fileChange","id":format!("edit-{t}"),"changes":[{"path":format!("{root}/index.html")}]}}}),
+                    ];
+                    let text = reply(t);
+                    let mut events: Vec<Vec<Value>> = vec![];
+                    let mut at = 0;
+                    for (i, chunk) in text.as_bytes().chunks(33).enumerate() {
+                        if i.is_multiple_of(15) { events.push(vec![]); }
+                        events.last_mut().unwrap().push(json!({"method":"item/agentMessage/delta","params":{"itemId":format!("a{t}"),"delta":&text[at..at + chunk.len()]}}));
+                        at += chunk.len();
+                    }
+                    events[0].splice(0..0, tools("item/started"));
+                    let middle = events.len() / 2;
+                    events[middle].extend(tools("item/completed"));
+                    for batch in events {
+                        batch_ms.push(frame(cx, &batch, true)?);
+                        if *batch_ms.last().unwrap() > 16. { slow.push((t, *batch_ms.last().unwrap())); }
+                    }
+                    let streamed = view.read_with(cx, |this, _| this.messages.last().is_some_and(|m| m.text == text));
+                    if !streamed { return Err(format!("Turn {t}: streamed reply was not assembled intact")); }
+                    let content = image(t).map_or_else(|| json!([]), |url| json!([{"type":"image","url":url}]));
+                    frame(cx, &[
+                        json!({"method":"item/completed","params":{"item":{"type":"agentMessage","id":format!("a{t}"),"text":text,"content":content}}}),
+                        json!({"method":"turn/completed","params":{"turn":{"id":format!("turn-{t}"),"status":"completed"}}}),
+                    ], false)?;
+                    key_ms.push(frame(cx, &[], true)?);
+                    keystrokes.push(*key_ms.last().unwrap());
+                    cx.background_executor().timer(Duration::from_millis(2)).await;
+                }
+                // Least-squares slope after warm-up, in MiB per 100 turns.
+                let slope = |field: &str| {
+                    let points: Vec<(f64, f64)> = checkpoints.iter().filter(|p| p["turn"].as_u64().unwrap() as usize >= WARM_UP)
+                        .map(|p| (p["turn"].as_f64().unwrap(), p[field].as_f64().unwrap())).collect();
+                    let n = points.len() as f64;
+                    let (mx, my) = (points.iter().map(|p| p.0).sum::<f64>() / n, points.iter().map(|p| p.1).sum::<f64>() / n);
+                    let var = points.iter().map(|p| (p.0 - mx).powi(2)).sum::<f64>();
+                    100. * points.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum::<f64>() / var
+                };
+                let metrics = json!({
+                    "scope": "One native Windows run, hidden 1600x1000 window, no host. 300 agent turns across three conversations (switch every 15 turns, history replayed as on reconnect): user message, turn start, two tool items, a 0.3-12 KB markdown reply streamed as 33-byte deltas in batches of 15 (protocol_event, publish, one keystroke, draw), completion, one isolated keystroke. Memory is process-wide (private bytes, working set) and live Rust heap; times are CPU dispatch/draw.",
+                    "slope_mib_per_100_turns_after_warm_up": {
+                        "private": slope("private_mib"), "working_set": slope("working_set_mib"),
+                        "live_heap": slope("live_heap_mib"), "session_text": slope("session_text_kib") / 1024., "open_text": slope("open_text_kib") / 1024.,
+                    },
+                    "checkpoints": checkpoints, "keystroke_ms": keystrokes, "batches_over_16ms": slow,
+                });
+                std::fs::write(output.join("metrics.json"), serde_json::to_vec_pretty(&metrics).unwrap()).map_err(|e| e.to_string())?;
+                eprintln!("{metrics}");
+                let worst = checkpoints.iter().map(|p| p["keystroke_ms_max"].as_f64().unwrap()).fold(0., f64::max);
+                if worst > 50. { return Err(format!("A keystroke took {worst:.1} ms; the budget is 50 ms")); }
+                Ok(())
+            }.await;
+            *outcome.lock().unwrap() = check;
+            cx.update(|cx| cx.quit());
+        }).detach();
+    });
+    observed.lock().unwrap().clone().map_err(|e| anyhow::anyhow!(e))
 }
 
 #[test]

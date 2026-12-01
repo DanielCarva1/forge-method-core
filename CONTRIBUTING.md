@@ -163,6 +163,11 @@ following the tail and again from old history. It writes per-batch time, firstâ†
 growth, CPU and allocations to `forge-ui-checks/streaming.json`. For A/B, copy each
 commit's optimized test binary aside and interleave runs.
 
+`LongSession` compresses a working day: 300 agent turns (tool items, 0.3â€“12 KB streamed
+replies, images) across three conversations with switches, sampling private memory, live
+heap, keystroke and batch times every 25 turns into `forge-ui-checks/longsession.json`.
+For budget numbers run it optimized (`cargo test --release`, see the test's name in the script).
+
 Draw times are CPU dispatch, not GPU presentation.
 
 Compare against the previous report before and after a change. Concurrent
