@@ -168,6 +168,14 @@ replies, images) across three conversations with switches, sampling private memo
 heap, keystroke and batch times every 25 turns into `forge-ui-checks/longsession.json`.
 For budget numbers run it optimized (`cargo test --release`, see the test's name in the script).
 
+`ReturnToApp` streams a reply through the production channel and 60 ms poll while the window
+is behind other windows or minimized (6 interleaved runs each, `FORGE_RETURN_RUNS`,
+`FORGE_RETURN_SECONDS`), then restores it with `SW_SHOWNOACTIVATE` and a posted `WM_ACTIVATE`.
+It records when the first frame after return rendered and finished presenting, whether it
+held every event applied before return, and hidden CPU and frames. The window is an off-screen
+tool window that is never activated, so it does not touch the desktop; it is not a real Alt+Tab
+(no restore animation, and an off-screen window may present differently). Budget numbers: optimized.
+
 Draw times are CPU dispatch, not GPU presentation.
 
 Compare against the previous report before and after a change. Concurrent
