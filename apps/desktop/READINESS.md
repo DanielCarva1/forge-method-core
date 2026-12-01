@@ -35,12 +35,12 @@ Release build, throwaway profile, interleaved runs.
 
 | Budget | Target | Current (2026-12-01) |
 | --- | --- | --- |
-| Typing | every keystroke drawn under 50 ms, typically under 16 ms, also while importing or streaming | met: worst keystroke per run median 8.1 ms, max 8.7 ms during a 64 MiB import (12 runs, keystroke every 20 ms; was median 22 ms, max 65 ms). Drafts queue while the store is busy; streaming not re-measured |
+| Typing | every keystroke drawn under 50 ms, typically under 16 ms, also while importing or streaming | met: worst keystroke per run median 8.1 ms, max 8.7 ms during a 64 MiB import (12 runs, keystroke every 20 ms; was median 22 ms, max 65 ms). Drafts queue while the store is busy and never run the WAL checkpoint (it stalled a keystroke up to 580 ms every ~1,000 drafts; long session now worst 7.7–18 ms) |
 | Frames | streaming and scrolling batches under 16 ms | ~10 ms per streaming batch |
 | Startup | usable window under 1 s, also with a large profile | ~0.6 s to a native window; large profile not measured |
 | Return to app | current content on the first frame after Alt+Tab, under 100 ms | not measured |
 | Background | under 1% of a core with no agent activity; agent events are still applied while hidden | 0.39% behind other windows, 0.70% minimized |
-| Memory | about 100 MiB idle; no growth over hours of agent activity | 81 MiB idle; long session not measured |
+| Memory | about 100 MiB idle; no growth over hours of agent activity | 81 MiB idle. Long session (300 turns, 3 conversations, `LongSession`, median of 3 optimized runs): flat after turn 150 (private +0.5, live heap +0.2 MiB per 100 turns, ~ the retained text). Plateau 410 MiB private / 110 MiB heap is shown images: each stays decoded at full size and in the GPU atlas for the session (~6 MiB heap, ~25 MiB private per 1774x887 image); without images 119 / 37 MiB |
 
 Select only checks needed for a concrete change. Do not repeat all past journeys,
 run full suites or add a generic evaluator platform as a delivery ritual. New

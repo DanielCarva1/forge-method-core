@@ -1141,7 +1141,8 @@ fn native_long_session_keeps_memory_and_input_flat() -> Result<()> {
     const TURNS: usize = 300;
     const SWITCH: usize = 15;
     const CHECKPOINT: usize = 25;
-    const WARM_UP: usize = 50;
+    // Every distinct image has been shown, decoded and uploaded by then.
+    const WARM_UP: usize = 150;
     const SIZES: [usize; 6] = [300, 900, 1800, 3500, 6000, 12000];
     let conversation = |t: usize| (t / SWITCH) % 3;
     let reply = |t: usize| {
