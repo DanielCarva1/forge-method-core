@@ -852,7 +852,7 @@ fn native_history_and_import_keep_input_responsive() -> Result<()> {
                     }).map_err(|e| e.to_string())?;
                     typed_during_import |= typed;
                     input_draw_ms.push(frame.elapsed().as_secs_f64() * 1000.);
-                    cx.background_executor().timer(Duration::from_millis(100)).await;
+                    cx.background_executor().timer(Duration::from_millis(20)).await;
                 }
                 let import_ms = importing.elapsed().as_secs_f64() * 1000.;
                 if let Some(error) = view.read_with(cx, |this, _| this.error.clone()) { return Err(error); }
@@ -872,7 +872,7 @@ fn native_history_and_import_keep_input_responsive() -> Result<()> {
                 }
                 let input_max_ms = input_draw_ms.iter().copied().fold(0., f64::max);
                 let metrics = json!({
-                    "scope":"One unoptimized test-binary native Windows run on an SSD fixture; draw timings are UI dispatch/CPU draw, not GPU presentation. First draw excludes executable loading and model startup. File is a generated warm 64 MiB reference.",
+                    "scope":"One unoptimized test-binary native Windows run on an SSD fixture; draw timings are UI dispatch/CPU draw, not GPU presentation. First draw excludes executable loading and model startup. File is a generated warm 64 MiB reference; a keystroke every 20 ms.",
                     "messages":2000, "images":40, "first_draw_ms":first_draw_ms,
                     "history_draw_ms":history_draw_ms, "attach_dispatch_ms":attach_dispatch_ms,
                     "input_draw_ms":input_draw_ms, "input_draw_ms_max":input_max_ms, "import_ms":import_ms,
