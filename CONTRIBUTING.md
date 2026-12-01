@@ -160,7 +160,9 @@ It writes `forge-measure/latest.json` in the target directory.
 `Streaming` builds that history through `protocol_event`, then streams a ~100 KB
 markdown reply as 3,000 deltas in 60 ms batches (events, publish, one keystroke, draw),
 following the tail and again from old history. It writes per-batch time, first→last 10%
-growth, CPU and allocations to `forge-ui-checks/streaming.json`. For A/B, copy each
+growth, CPU, conversation renders and allocations to `forge-ui-checks/streaming.json`.
+`FORGE_STREAM_SHAPE=paragraph|code|json` streams a reply with no blank line instead
+(one paragraph, a fenced code block, minified JSON in a fence). For A/B, copy each
 commit's optimized test binary aside and interleave runs.
 
 `LongSession` compresses a working day: 300 agent turns (tool items, 0.3–12 KB streamed
