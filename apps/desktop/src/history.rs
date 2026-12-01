@@ -3,7 +3,7 @@ use crate::tr;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::Value;
-use std::path::Path;
+use std::{ops::Range, path::Path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -18,6 +18,27 @@ pub struct Message {
     pub text: String,
     pub incomplete: bool,
     pub images: Vec<String>,
+}
+
+/// Splits a long reply after blank lines outside code fences. A boundary depends only
+/// on the text before it, so appending never moves the rows already shown.
+pub fn rows(text: &str) -> Vec<Range<usize>> {
+    const ROW: usize = 4096;
+    let (mut rows, mut start, mut end, mut fence) = (vec![], 0, 0, false);
+    for line in text.split_inclusive('\n').filter(|_| text.len() > ROW) {
+        end += line.len();
+        let code = line.trim_start();
+        if code.starts_with("```") || code.starts_with("~~~") {
+            fence = !fence;
+        } else if !fence && code.is_empty() && line.ends_with('\n') && end - start >= ROW {
+            rows.push(start..end);
+            start = end;
+        }
+    }
+    if start < text.len() || rows.is_empty() {
+        rows.push(start..text.len());
+    }
+    rows
 }
 
 pub fn validate(thread: &Value, root: &str, expected: Option<&str>) -> Result<String> {
@@ -132,5 +153,18 @@ mod tests {
         assert!(validate(&thread, root, Some("one")).is_ok());
         assert!(validate(&thread, root, Some("two")).is_err());
         assert!(validate(&thread, "missing-directory", Some("one")).is_err());
+    }
+
+    #[test]
+    fn long_replies_split_after_blank_lines_outside_code_and_keep_shown_rows() {
+        let text = format!(
+            "{}\n\n```\n{}\n\n```\n\nend",
+            "a".repeat(5000),
+            "b".repeat(5000)
+        );
+        let rows = rows(&text);
+        assert_eq!(rows, [0..5002, 5002..10013, 10013..text.len()]);
+        assert_eq!(rows[..1], super::rows(&text[..5100])[..1]);
+        assert_eq!(super::rows("short\n\ntext"), vec![0..11]);
     }
 }

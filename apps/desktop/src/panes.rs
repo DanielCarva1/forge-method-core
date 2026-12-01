@@ -63,6 +63,8 @@ pub(super) struct Conversation {
     pub scroll: ListState,
     pub answers: Vec<Entity<TextareaState>>,
     pub question_id: Option<String>,
+    /// List rows: a message and the part of its text shown.
+    pub rows: Vec<(Arc<Message>, std::ops::Range<usize>)>,
     #[cfg(test)]
     pub renders: usize,
 }
@@ -182,6 +184,7 @@ impl Panes {
                 scroll: app.scroll.clone(),
                 answers: vec![],
                 question_id: None,
+                rows: vec![],
                 #[cfg(test)]
                 renders: 0,
             }),

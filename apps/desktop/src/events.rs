@@ -28,7 +28,6 @@ impl Forge {
                 } else {
                     self.messages.push(Arc::new(Message { id: id.into(), role: Role::Agent, text: text.into(), images: vec![], incomplete: true }));
                 }
-                self.remeasure_message(id);
             }
             "item/completed" => {
                 let item = &params["item"];
@@ -55,7 +54,6 @@ impl Forge {
                         Some(old) => *old = message,
                         None => self.messages.push(message),
                     }
-                    self.remeasure_message(id);
                 } else {
                     // Conversation messages never change work records; tool items may.
                     self.refresh();
@@ -111,14 +109,6 @@ impl Forge {
                 }
             }
             _ => {}
-        }
-    }
-
-    fn remeasure_message(&self, id: &str) {
-        if let Some(index) = self.messages.iter().position(|m| m.id == id)
-            && index < self.scroll.item_count()
-        {
-            self.scroll.remeasure_items(index..index + 1);
         }
     }
 }

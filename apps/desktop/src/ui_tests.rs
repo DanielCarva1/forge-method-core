@@ -691,6 +691,53 @@ fn long_conversation_keeps_tail_and_can_scroll_back(cx: &mut TestAppContext) {
     visual.update(|window, _| window.remove_window());
 }
 
+#[gpui_kit::test]
+fn long_reply_rows_select_across_their_boundary(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+    store.create(dir.path(), "Long reply").unwrap();
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    cx.update(gpui_kit::init);
+    let mut view = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let forge = cx.new(|cx| Forge::new(dir.path().into(), store, runtime, window, cx));
+        view = Some(forge.clone());
+        gpui_kit::base::Root::new(forge, window, cx)
+    });
+    let view = view.unwrap();
+    visual.simulate_resize(size(px(1600.), px(1000.)));
+    visual.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.ready = true;
+            let text = format!("{}\n\nOmega end.", "word ".repeat(900));
+            this.messages = vec![Arc::new(Message {
+                id: "reply".into(),
+                role: Role::Agent,
+                text,
+                incomplete: false,
+                images: vec![],
+            })];
+            this.publish(cx);
+        })
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    let (first, second) = (
+        visual.debug_bounds("message-0").expect("first row"),
+        visual.debug_bounds("message-1").expect("second row"),
+    );
+    let start = point(first.left() + px(40.), first.bottom() - px(20.));
+    visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_move(
+        second.center(),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    visual.simulate_mouse_up(second.center(), MouseButton::Left, Modifiers::default());
+    let selected = visual.update(gpui_kit::base::TextSelection::selected_text);
+    assert!(selected.contains("word\n\nOmega"), "{selected:?}");
+}
+
 #[test]
 #[cfg(windows)]
 #[ignore = "Focused native history/import timing; requires a fresh FORGE_PERF_DIR and no host"]

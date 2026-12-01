@@ -132,13 +132,32 @@ impl Render for Conversation {
                     ),
             );
         }
+        // Long replies become several rows, so a stream lays out only the rows in view.
+        let rows: Vec<_> = self
+            .messages
+            .iter()
+            .flat_map(|m| {
+                forge_desktop::history::rows(&m.text)
+                    .into_iter()
+                    .map(move |r| (m.clone(), r))
+            })
+            .collect();
+        let count = self.scroll.item_count();
+        for (ix, ((a, ra), (b, rb))) in self.rows.iter().zip(&rows).enumerate().take(count) {
+            let same = Arc::ptr_eq(a, b)
+                || (a.text[ra.clone()] == b.text[rb.clone()]
+                    && a.images == b.images
+                    && a.role == b.role);
+            if ra != rb || !same {
+                self.scroll.remeasure_items(ix..ix + 1);
+            }
+        }
+        self.rows = rows;
         if !self.messages.is_empty() {
-            let count = self.scroll.item_count();
-            if count < self.messages.len() {
-                self.scroll
-                    .splice(count..count, self.messages.len() - count);
-            } else if count > self.messages.len() {
-                self.scroll.splice(self.messages.len()..count, 0);
+            if count < self.rows.len() {
+                self.scroll.splice(count..count, self.rows.len() - count);
+            } else if count > self.rows.len() {
+                self.scroll.splice(self.rows.len()..count, 0);
             }
             let owner = cx.entity().downgrade();
             conversation = conversation.child(
@@ -1086,9 +1105,10 @@ impl Conversation {
     }
 
     fn render_message(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(message) = self.messages.get(index) else {
+        let Some((message, range)) = self.rows.get(index).cloned() else {
             return div().into_any_element();
         };
+        let (first, last) = (range.start == 0, range.end == message.text.len());
         let scale = (f32::from(window.viewport_size().width) / 1700.).clamp(1., 1.35);
         let muted = cx.theme().muted_foreground;
         let owner = self.owner.0.clone();
@@ -1114,49 +1134,54 @@ impl Conversation {
         }
         div()
             .debug_selector(move || format!("message-{index}"))
-            .py_4()
+            .when(first, Styled::pt_4)
+            // A row continuing a reply keeps the paragraph gap its text view leaves out.
+            .when(!first, |row| row.pt(rems(0.75)))
+            .when(last, Styled::pb_4)
             .flex()
             .flex_col()
             .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .size(px(32. * scale))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(cx.theme().primary.opacity(0.18))
-                            .text_color(cx.theme().foreground)
-                            .child(if message.role == Role::User {
-                                tr!("Y", "V")
+            .when(first, |row| {
+                row.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .size(px(32. * scale))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(cx.theme().primary.opacity(0.18))
+                                .text_color(cx.theme().foreground)
+                                .child(if message.role == Role::User {
+                                    tr!("Y", "V")
+                                } else {
+                                    "F"
+                                }),
+                        )
+                        .child(div().text_sm().text_color(muted).child(
+                            if message.role == Role::User {
+                                tr!("You", "Você")
                             } else {
-                                "F"
-                            }),
-                    )
-                    .child(div().text_sm().text_color(muted).child(
-                        if message.role == Role::User {
-                            tr!("You", "Você")
-                        } else {
-                            "FORGE"
-                        },
-                    )),
-            )
+                                "FORGE"
+                            },
+                        )),
+                )
+            })
             .child(
                 TextView::markdown(
-                    SharedString::from(format!("msg-{}", message.id)),
-                    message.text.clone(),
+                    SharedString::from(format!("msg-{}-{}", message.id, range.start)),
+                    message.text[range].to_owned(),
                 )
                 .selectable(true)
                 .on_link_click(move |url, _, _, cx| {
                     let _ = owner.update(cx, |this, cx| this.open_reference(url, cx));
                 }),
             )
-            .child(message_images)
+            .when(last, |row| row.child(message_images))
             .into_any_element()
     }
 }
