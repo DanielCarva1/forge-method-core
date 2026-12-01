@@ -40,7 +40,7 @@ Release build, throwaway profile, interleaved runs.
 | Startup | usable window under 1 s, also with a large profile | ~0.6 s to a native window; large profile not measured |
 | Return to app | current content on the first frame after Alt+Tab, under 100 ms | not measured |
 | Background | under 1% of a core with no agent activity; agent events are still applied while hidden | 0.39% behind other windows, 0.70% minimized |
-| Memory | about 100 MiB idle; no growth over hours of agent activity | 81 MiB idle. Long session (300 turns, 3 conversations, `LongSession`, median of 3 optimized runs): flat after turn 150 (private +0.5, live heap +0.2 MiB per 100 turns, ~ the retained text). Plateau 410 MiB private / 110 MiB heap is shown images: each stays decoded at full size and in the GPU atlas for the session (~6 MiB heap, ~25 MiB private per 1774x887 image); without images 119 / 37 MiB |
+| Memory | about 100 MiB idle; no growth over hours of agent activity | 81 MiB idle. Long session (300 turns, 3 conversations, 12 images, `LongSession`, median of 3 optimized runs): 126 MiB private / 40 MiB live heap at turn 300 (was 410 / 110), flat after warm-up (+1.0 / +0.2 MiB per 100 turns). Chat images are decoded once at display size (~0.3 MiB each, was ~6 MiB heap + ~24 MiB private at full size); a previewed image is released from the GPU atlas when replaced |
 
 Select only checks needed for a concrete change. Do not repeat all past journeys,
 run full suites or add a generic evaluator platform as a delivery ritual. New
