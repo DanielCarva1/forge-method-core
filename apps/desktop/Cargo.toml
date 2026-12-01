@@ -10,8 +10,7 @@ workspace = true
 
 [dependencies]
 forge-core = { path = "../../crates/forge-core" }
-gpui-kit = "=0.7.1"
-gpui-wry = "=0.7.1"
+gpui-kit = "=0.12.0"
 raw-window-handle = "0.6"
 wry = { package = "lb-wry", version = "=0.53.3" }
 url = "2"
@@ -19,7 +18,7 @@ mime_guess = "2"
 percent-encoding = "2"
 data-url = "0.3"
 base64 = "0.22"
-notify = "8"
+notify = "9"
 tempfile = "3"
 anyhow.workspace = true
 serde.workspace = true
@@ -36,7 +35,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 windows = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_Security_Credentials", "Win32_Globalization"] }
 
 [dev-dependencies]
-gpui-kit = { version = "=0.7.1", features = ["test-support"] }
+gpui-kit = { version = "=0.12.0", features = ["test-support"] }
 
 [[example]]
 name = "recovery-host"

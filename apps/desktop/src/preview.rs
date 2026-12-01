@@ -1,6 +1,5 @@
 use super::*;
 use forge_desktop::artifacts::{self, Target};
-use gpui_wry::WebView;
 use notify::Watcher;
 use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -262,13 +261,13 @@ impl panes::ResultPane {
                 },
             )
             .build_as_child_async(&parent).await;
-        let _ = view.update_in(cx, |this, window, cx| {
+        let _ = view.update_in(cx, |this, _, cx| {
             if this.preview.request != request {
                 return;
             }
             this.preview.browser_task = None;
             match result {
-                Ok(browser) => this.preview.browser = Some(cx.new(|cx| WebView::new(browser, window, cx))),
+                Ok(browser) => this.preview.browser = Some(cx.new(|_| WebView::new(browser))),
                 Err(e) => {
                     this.preview.loading.store(false, Ordering::Relaxed);
                     this.preview.content = Content::Error(tf!(
@@ -280,6 +279,89 @@ impl panes::ResultPane {
             cx.notify();
         });
         }));
+    }
+}
+
+/// Wry's native WebView2 child window, kept over the GPUI element that renders it.
+pub(super) struct WebView {
+    webview: wry::WebView,
+    visible: bool,
+    bounds: Bounds<Pixels>,
+}
+
+impl WebView {
+    fn new(webview: wry::WebView) -> Self {
+        let _ = webview.set_bounds(wry::Rect::default());
+        Self {
+            webview,
+            visible: true,
+            bounds: Bounds::default(),
+        }
+    }
+
+    pub(super) fn show(&mut self) {
+        let _ = self.webview.set_visible(true);
+        self.visible = true;
+    }
+
+    pub(super) fn hide(&mut self) {
+        let _ = self.webview.focus_parent();
+        let _ = self.webview.set_visible(false);
+        self.visible = false;
+    }
+
+    pub(super) fn visible(&self) -> bool {
+        self.visible
+    }
+
+    pub(super) fn bounds(&self) -> Bounds<Pixels> {
+        self.bounds
+    }
+}
+
+impl std::ops::Deref for WebView {
+    type Target = wry::WebView;
+
+    fn deref(&self) -> &wry::WebView {
+        &self.webview
+    }
+}
+
+impl Render for WebView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        let blur = view.clone();
+        canvas(
+            move |bounds, _, cx| {
+                view.update(cx, |this, _| {
+                    this.bounds = bounds;
+                    if this.visible {
+                        let at = |v: Pixels| f64::from(f32::from(v));
+                        let _ = this.webview.set_bounds(wry::Rect {
+                            position: wry::dpi::LogicalPosition::new(
+                                at(bounds.origin.x),
+                                at(bounds.origin.y),
+                            )
+                            .into(),
+                            size: wry::dpi::LogicalSize::new(
+                                at(bounds.size.width),
+                                at(bounds.size.height),
+                            )
+                            .into(),
+                        });
+                    }
+                });
+            },
+            move |bounds, (), window, _| {
+                // A click elsewhere in GPUI takes keyboard focus back from the page.
+                window.on_mouse_event(move |event: &MouseDownEvent, _, _, cx| {
+                    if !bounds.contains(&event.position) {
+                        let _ = blur.read(cx).webview.focus_parent();
+                    }
+                });
+            },
+        )
+        .size_full()
     }
 }
 
@@ -371,8 +453,7 @@ impl panes::ResultPane {
         let root = self
             .work
             .as_ref()
-            .map(|w| PathBuf::from(&w.root))
-            .unwrap_or_default();
+            .map_or_default(|w| PathBuf::from(&w.root));
         self.preview.last_refresh = Instant::now();
         self.preview.browser_task = None;
         self.preview.loading.store(true, Ordering::Relaxed);

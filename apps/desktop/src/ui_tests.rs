@@ -126,7 +126,7 @@ fn model_dropdown_selects_directly_without_sending_or_losing_drafts(cx: &mut Tes
         visual.update(|window, cx| window.draw(cx).clear(cx));
         visual.run_until_parked();
     };
-    let press = |visual: &mut VisualTestContext, keys: &str| {
+    let press = |visual: &mut VisualTestContext, keys: &'static str| {
         for key in keys.split_whitespace() {
             visual.update(|window, cx| window.draw(cx).clear(cx));
             let keystroke = Keystroke::parse(key).unwrap();
@@ -223,12 +223,9 @@ fn model_dropdown_selects_directly_without_sending_or_losing_drafts(cx: &mut Tes
         menu.size.height <= px(340.),
         "Long model lists must scroll within a bounded menu"
     );
-    press(
-        visual,
-        &std::iter::repeat_n("down", 41)
-            .collect::<Vec<_>>()
-            .join(" "),
-    );
+    for _ in 0..41 {
+        press(visual, "down");
+    }
     press(visual, "enter");
     settle(visual);
     visual.update(|_, cx| assert_eq!(view.read(cx).model, view.read(cx).models.last().cloned()));
@@ -393,7 +390,7 @@ fn independent_panes_update_together_without_invalidating_siblings(cx: &mut Test
 #[gpui_kit::test]
 fn composer_keyboard_sends_once_and_respects_pending_interactions(cx: &mut TestAppContext) {
     // Windows emits control keys without text; simulated IME would also insert \n/\t.
-    let press = |visual: &mut VisualTestContext, keys: &str| {
+    let press = |visual: &mut VisualTestContext, keys: &'static str| {
         for key in keys.split_whitespace() {
             visual.update(|window, cx| window.draw(cx).clear(cx));
             let keystroke = Keystroke::parse(key).unwrap();
@@ -933,7 +930,7 @@ fn native_preview_renders_assets_refreshes_and_hides() {
                                 if covered { return Err("Native browser covers the resize handle".into()); }
                             }
                         }
-                        eprintln!("Preview bounds: {bounds:?}; native: {:?}", browser.raw().bounds());
+                        eprintln!("Preview bounds: {bounds:?}; native: {:?}", wry::WebView::bounds(browser));
                         Ok(())
                     }).map_err(|e| e.to_string())??;
                 }
