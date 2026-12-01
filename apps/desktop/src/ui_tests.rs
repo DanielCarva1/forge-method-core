@@ -1,7 +1,8 @@
 #![allow(clippy::cast_possible_truncation)] // Test-only pixel probes.
 use super::*;
 use core::prelude::v1::test;
-use serde_json::json;
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 #[gpui_kit::test]
 fn activity_updates_preserve_preview_draft_and_handle_interruption(cx: &mut TestAppContext) {
@@ -817,6 +818,198 @@ fn native_history_and_import_keep_input_responsive() -> Result<()> {
                     "history_draw_ms":history_draw_ms, "attach_dispatch_ms":attach_dispatch_ms,
                     "input_draw_ms":input_draw_ms, "import_ms":import_ms,
                     "typed_during_import":typed_during_import, "draft_preserved":true, "reference_bytes":64 * 1024 * 1024,
+                });
+                std::fs::write(output.join("metrics.json"), serde_json::to_vec_pretty(&metrics).unwrap()).map_err(|e| e.to_string())?;
+                eprintln!("{metrics}");
+                Ok(())
+            }.await;
+            *outcome.lock().unwrap() = check;
+            cx.update(|cx| cx.quit());
+        }).detach();
+    });
+    observed
+        .lock()
+        .unwrap()
+        .clone()
+        .map_err(|e| anyhow::anyhow!(e))
+}
+
+/// Counts heap allocations so streaming measurements can report allocation pressure.
+struct CountingAlloc;
+static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+static ALLOCATED_BYTES: AtomicU64 = AtomicU64::new(0);
+// SAFETY: every call forwards unchanged to the system allocator.
+unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, Relaxed);
+        ALLOCATED_BYTES.fetch_add(layout.size() as u64, Relaxed);
+        // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract.
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        // SAFETY: `ptr` came from `System` with this layout.
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, Relaxed);
+        ALLOCATED_BYTES.fetch_add(size as u64, Relaxed);
+        // SAFETY: the caller upholds `GlobalAlloc::realloc`'s contract.
+        unsafe { std::alloc::System.realloc(ptr, layout, size) }
+    }
+}
+#[global_allocator]
+static COUNTING_ALLOC: CountingAlloc = CountingAlloc;
+
+#[test]
+#[cfg(windows)]
+#[ignore = "Focused native streaming timing; requires a fresh FORGE_PERF_DIR and no host"]
+fn native_streaming_reply_keeps_input_responsive() -> Result<()> {
+    use std::time::Instant;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetProcessTimes(
+            process: isize,
+            created: *mut u64,
+            exited: *mut u64,
+            kernel: *mut u64,
+            user: *mut u64,
+        ) -> i32;
+    }
+    let cpu_ms = || {
+        let (mut created, mut exited, mut kernel, mut user) = (0, 0, 0, 0);
+        // SAFETY: -1 is the current-process pseudo-handle; the outputs are live locals.
+        unsafe {
+            GetProcessTimes(
+                -1,
+                &raw mut created,
+                &raw mut exited,
+                &raw mut kernel,
+                &raw mut user,
+            )
+        };
+        (kernel + user) as f64 / 10_000.
+    };
+    let output = PathBuf::from(
+        std::env::var_os("FORGE_PERF_DIR")
+            .ok_or_else(|| anyhow::anyhow!("FORGE_PERF_DIR is required"))?,
+    );
+    anyhow::ensure!(
+        output.is_absolute() && !output.exists(),
+        "Use a fresh absolute fixture directory"
+    );
+    let data = output.join("profile");
+    let project = output.join("project");
+    std::fs::create_dir_all(&data)?;
+    std::fs::create_dir_all(&project)?;
+    let reference = project.join("reference.png");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("design/materials/mare-glass.png"),
+        &reference,
+    )?;
+    let store = Arc::new(Store::open(&data.join("state.db"))?);
+    let work = store.create(&project, "Native streaming")?;
+    let runtime = Arc::new(tokio::runtime::Runtime::new()?);
+    // A ~100 KB markdown reply streamed as 3,000 deltas of 23–43 characters.
+    let sizes: Vec<usize> = (0..3000).map(|i| 23 + i * 13 % 21).collect();
+    let total: usize = sizes.iter().sum();
+    let section = |n| {
+        format!(
+            "## Section {n}\n\nThis paragraph explains **step {n}** with `code` and a [link](https://example.com/{n}).\n\n- first point for {n}\n- second point\n\n```rust\nlet value = {n};\n```\n\n"
+        )
+    };
+    let reply = (0..1000).map(section).collect::<String>()[..total].to_owned();
+    let stream = |id: &str| -> Vec<Vec<Value>> {
+        let mut at = 0;
+        let deltas: Vec<Value> = sizes.iter().map(|size| {
+            at += size;
+            json!({"method":"item/agentMessage/delta","params":{"itemId":id,"delta":&reply[at - size..at]}})
+        }).collect();
+        deltas.chunks(15).map(<[Value]>::to_vec).collect()
+    };
+    let history: Vec<Value> = (0..2000).map(|i| json!({"method":"item/completed","params":{"item":{
+        "type":"agentMessage", "id":format!("m{i}"), "text":format!("Message **{i}**: a creation being revised."),
+        "content": if i % 50 == 0 { json!([{"type":"image","url":reference}]) } else { json!([]) }}}})).collect();
+    let passes = [
+        ("tail", stream("stream-tail"), None),
+        ("history", stream("stream-history"), Some(1000)),
+    ];
+    let outcome = Arc::new(std::sync::Mutex::new(Err::<(), String>(
+        "Streaming check did not finish".into(),
+    )));
+    let observed = outcome.clone();
+    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
+        gpui_kit::init(cx);
+        let (handle, view) = gpui_kit::open_window(WindowOptions {
+            show: false, focus: false,
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1600.), px(1000.))))),
+            ..Default::default()
+        }, cx, |window, cx| cx.new(|cx| Forge::new(data, store.clone(), runtime, window, cx))).unwrap();
+        handle.update(cx, |_, window, cx| {
+            window.resize(size(px(1600.), px(1000.)));
+            window.bounds_changed(cx);
+            view.update(cx, |this, cx| {
+                this.ready = true;
+                for event in history { this.protocol_event(&event); }
+                this.publish(cx);
+                this.input.focus_handle(cx).focus(window, cx);
+            });
+            window.draw(cx).clear(cx);
+        }).unwrap();
+        cx.spawn(async move |cx| {
+            let check = async {
+                let mut results = serde_json::Map::new();
+                let mut keystrokes = 0;
+                for (name, batches, anchor) in passes {
+                    handle.update(cx, |_, window, cx| {
+                        if let Some(item_ix) = anchor {
+                            view.update(cx, |this, _| this.scroll.scroll_to(ListOffset { item_ix, offset_in_item: px(0.) }));
+                        }
+                        window.draw(cx).clear(cx);
+                    }).map_err(|e| e.to_string())?;
+                    let (mut batch_ms, mut allocations, mut bytes, mut handled) = (vec![], vec![], vec![], 0);
+                    let cpu = cpu_ms();
+                    for batch in batches {
+                        let (count, size) = (ALLOCATIONS.load(Relaxed), ALLOCATED_BYTES.load(Relaxed));
+                        let frame = Instant::now();
+                        // The production poll loop: apply the pending events, publish, then draw.
+                        handled += usize::from(handle.update(cx, |_, window, cx| {
+                            view.update(cx, |this, cx| {
+                                for event in batch { this.protocol_event(&event); }
+                                this.publish(cx);
+                            });
+                            let typed = window.dispatch_keystroke(Keystroke::parse("x").unwrap(), cx);
+                            window.draw(cx).clear(cx);
+                            typed
+                        }).map_err(|e| e.to_string())?);
+                        batch_ms.push(frame.elapsed().as_secs_f64() * 1000.);
+                        allocations.push((ALLOCATIONS.load(Relaxed) - count) as f64);
+                        bytes.push((ALLOCATED_BYTES.load(Relaxed) - size) as f64);
+                        keystrokes += 1;
+                        cx.background_executor().timer(Duration::from_millis(60)).await;
+                    }
+                    let cpu = cpu_ms() - cpu;
+                    let (text, top) = view.read_with(cx, |this, _| (this.messages.last().map(|m| m.text.clone()), this.scroll.logical_scroll_top().item_ix));
+                    if text.as_deref() != Some(reply.as_str()) { return Err(format!("{name}: streamed reply was not assembled intact")); }
+                    if anchor.is_some_and(|ix| top.abs_diff(ix) > 50) { return Err(format!("{name}: streaming moved the reader to item {top}")); }
+                    let median = |v: &mut Vec<f64>| { v.sort_by(f64::total_cmp); v[v.len() / 2] };
+                    let tenth = batch_ms.len() / 10;
+                    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+                    let (first, last) = (mean(&batch_ms[..tenth]), mean(&batch_ms[batch_ms.len() - tenth..]));
+                    let raw = batch_ms.clone();
+                    median(&mut batch_ms);
+                    results.insert(name.into(), json!({
+                        "batches": raw.len(), "keystrokes_handled": handled, "cpu_ms": cpu,
+                        "batch_ms_median": batch_ms[batch_ms.len() / 2], "batch_ms_p95": batch_ms[batch_ms.len() * 95 / 100],
+                        "batch_ms_max": batch_ms[batch_ms.len() - 1], "first_10pct_ms": first, "last_10pct_ms": last,
+                        "allocations_per_batch_median": median(&mut allocations), "bytes_per_batch_median": median(&mut bytes),
+                        "batch_ms": raw,
+                    }));
+                }
+                let draft = store.session(&work.id).map_err(|e| e.to_string())?.draft;
+                if draft != "x".repeat(keystrokes) { return Err(format!("Typing during streaming was not preserved: {} of {keystrokes}", draft.len())); }
+                let metrics = json!({
+                    "scope":"One native Windows run with a hidden 1600x1000 window; 2,000-message history, then a ~100 KB markdown reply as 3,000 deltas in batches of 15 (production poll: protocol_event, publish, one keystroke, draw), 60 ms apart. Times are CPU dispatch/draw, not GPU presentation; CPU and allocations are process-wide.",
+                    "reply_bytes": reply.len(), "passes": results,
                 });
                 std::fs::write(output.join("metrics.json"), serde_json::to_vec_pretty(&metrics).unwrap()).map_err(|e| e.to_string())?;
                 eprintln!("{metrics}");
