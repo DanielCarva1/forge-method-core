@@ -768,7 +768,10 @@ impl Render for ResultPane {
             preview::Content::Image(image) => Some(image.clone()),
             _ => None,
         };
-        if let Some(old) = self.shown_image.take_if(|old| image.as_ref().is_none_or(|new| !Arc::ptr_eq(old, new))) {
+        if let Some(old) = self
+            .shown_image
+            .take_if(|old| image.as_ref().is_none_or(|new| !Arc::ptr_eq(old, new)))
+        {
             cx.drop_image(old, Some(window));
         }
         self.shown_image = image;
@@ -1224,11 +1227,15 @@ impl Conversation {
                 .to_string_lossy()
                 .to_string();
             let content = if is_image(path) {
-                img(media::chat_image(path, &self.thumbnails, size(px(104.), px(72.))))
-                    .w(px(104.))
-                    .h(px(72.))
-                    .object_fit(ObjectFit::Contain)
-                    .into_any_element()
+                img(media::chat_image(
+                    path,
+                    &self.thumbnails,
+                    size(px(104.), px(72.)),
+                ))
+                .w(px(104.))
+                .h(px(72.))
+                .object_fit(ObjectFit::Contain)
+                .into_any_element()
             } else {
                 div().w(px(104.)).text_sm().child(label).into_any_element()
             };

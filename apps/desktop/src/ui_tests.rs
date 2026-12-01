@@ -569,21 +569,39 @@ fn embedded_history_image_renders_and_opens_without_http(cx: &mut TestAppContext
     }));
     visual.run_until_parked();
     visual.update(|window, cx| window.draw(cx).clear(cx));
-    let thumbnails = visual.update(|_, cx| view.read(cx).panes.as_ref().unwrap().conversation.read(cx).thumbnails.clone());
+    let thumbnails = visual.update(|_, cx| {
+        view.read(cx)
+            .panes
+            .as_ref()
+            .unwrap()
+            .conversation
+            .read(cx)
+            .thumbnails
+            .clone()
+    });
     let shown = size(px(280.), px(190.));
     assert!(
-        matches!(media::chat_image(&reference, &thumbnails, shown), ImageSource::Custom(_)),
+        matches!(
+            media::chat_image(&reference, &thumbnails, shown),
+            ImageSource::Custom(_)
+        ),
         "Embedded image was routed to HTTP"
     );
     let thumbnail = |visual: &mut VisualTestContext| {
-        visual.update(|window, cx| thumbnails.update(cx, |t, cx| t.get(&reference, shown, window, cx)))
+        visual.update(|window, cx| {
+            thumbnails.update(cx, |t, cx| t.get(&reference, shown, window, cx))
+        })
     };
     let _ = thumbnail(visual);
     visual.run_until_parked();
     let image = thumbnail(visual).expect("Image decode completed").unwrap();
     assert_eq!(image.size(0), size(DevicePixels(2), DevicePixels(3)));
     assert_eq!(&image.as_bytes(0).unwrap()[..4], &[10, 30, 230, 255]);
-    assert_eq!(image.id, thumbnail(visual).unwrap().unwrap().id, "Repaint reuses the decoded thumbnail");
+    assert_eq!(
+        image.id,
+        thumbnail(visual).unwrap().unwrap().id,
+        "Repaint reuses the decoded thumbnail"
+    );
     visual.update(|_, cx| {
         let preview = view.read(cx);
         assert_eq!(preview.preview(cx).title, "Image from the conversation");
@@ -1101,7 +1119,11 @@ fn native_long_session_keeps_memory_and_input_flat() -> Result<()> {
     const MIB: f64 = 1_048_576.;
     // (private bytes, working set) in MiB, from PROCESS_MEMORY_COUNTERS_EX.
     let memory = || {
-        let mut c = Counters { cb: size_of::<Counters>() as u32, faults: 0, sizes: [0; 9] };
+        let mut c = Counters {
+            cb: size_of::<Counters>() as u32,
+            faults: 0,
+            sizes: [0; 9],
+        };
         // SAFETY: -1 is the current-process pseudo-handle; `c` is a live local of `cb` bytes.
         unsafe { K32GetProcessMemoryInfo(-1, &raw mut c, c.cb) };
         (c.sizes[8] as f64 / MIB, c.sizes[1] as f64 / MIB)
@@ -1110,7 +1132,10 @@ fn native_long_session_keeps_memory_and_input_flat() -> Result<()> {
         std::env::var_os("FORGE_PERF_DIR")
             .ok_or_else(|| anyhow::anyhow!("FORGE_PERF_DIR is required"))?,
     );
-    anyhow::ensure!(output.is_absolute() && !output.exists(), "Use a fresh absolute fixture directory");
+    anyhow::ensure!(
+        output.is_absolute() && !output.exists(),
+        "Use a fresh absolute fixture directory"
+    );
     let data = output.join("profile");
     std::fs::create_dir_all(&data)?;
     let store = Arc::new(Store::open(&data.join("state.db"))?);
@@ -1120,7 +1145,10 @@ fn native_long_session_keeps_memory_and_input_flat() -> Result<()> {
         std::fs::create_dir_all(&project)?;
         for i in 0..4 {
             let image = project.join(format!("image-{i}.png"));
-            std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("design/materials/mare-glass.png"), &image)?;
+            std::fs::copy(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("design/materials/mare-glass.png"),
+                &image,
+            )?;
             images.push(image.to_string_lossy().into_owned());
         }
         works.push(store.create(&project, &format!("Conversation {c}"))?);
@@ -1137,23 +1165,49 @@ fn native_long_session_keeps_memory_and_input_flat() -> Result<()> {
     let reply = |t: usize| {
         let mut text = String::new();
         for n in 0.. {
-            if text.len() >= SIZES[t % 6] { break; }
-            text += &format!("## Step {t}.{n}\n\nTurn **{t}** revises `item {n}` and links [the result](https://example.com/{t}/{n}).\n\n- checked {n}\n- next\n\n```rust\nlet turn = {t};\n```\n\n");
+            if text.len() >= SIZES[t % 6] {
+                break;
+            }
+            text += &format!(
+                "## Step {t}.{n}\n\nTurn **{t}** revises `item {n}` and links [the result](https://example.com/{t}/{n}).\n\n- checked {n}\n- next\n\n```rust\nlet turn = {t};\n```\n\n"
+            );
         }
         text.truncate(SIZES[t % 6]);
         text
     };
     let prompt = |t: usize| format!("Please revise part {t} and keep the earlier choices.");
     let images: &'static [String] = images.leak();
-    let image = move |t: usize| t.is_multiple_of(5).then(|| images[conversation(t) * 4 + t / 5 % 4].clone());
+    let image = move |t: usize| {
+        t.is_multiple_of(5)
+            .then(|| images[conversation(t) * 4 + t / 5 % 4].clone())
+    };
     // What the host returns on reconnect: this conversation's earlier turns.
     let replay = move |c: usize, until: usize| -> Vec<Message> {
-        (0..until).filter(|&u| conversation(u) == c).flat_map(|u| [
-            Message { id: format!("u{u}"), role: Role::User, text: prompt(u), incomplete: false, images: vec![] },
-            Message { id: format!("a{u}"), role: Role::Agent, text: reply(u), incomplete: false, images: image(u).into_iter().collect() },
-        ]).collect()
+        (0..until)
+            .filter(|&u| conversation(u) == c)
+            .flat_map(|u| {
+                [
+                    Message {
+                        id: format!("u{u}"),
+                        role: Role::User,
+                        text: prompt(u),
+                        incomplete: false,
+                        images: vec![],
+                    },
+                    Message {
+                        id: format!("a{u}"),
+                        role: Role::Agent,
+                        text: reply(u),
+                        incomplete: false,
+                        images: image(u).into_iter().collect(),
+                    },
+                ]
+            })
+            .collect()
     };
-    let outcome = Arc::new(std::sync::Mutex::new(Err::<(), String>("Long-session check did not finish".into())));
+    let outcome = Arc::new(std::sync::Mutex::new(Err::<(), String>(
+        "Long-session check did not finish".into(),
+    )));
     let observed = outcome.clone();
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
@@ -1284,7 +1338,11 @@ fn native_long_session_keeps_memory_and_input_flat() -> Result<()> {
             cx.update(|cx| cx.quit());
         }).detach();
     });
-    observed.lock().unwrap().clone().map_err(|e| anyhow::anyhow!(e))
+    observed
+        .lock()
+        .unwrap()
+        .clone()
+        .map_err(|e| anyhow::anyhow!(e))
 }
 
 #[test]
@@ -2458,22 +2516,55 @@ fn native_return_to_app_shows_current_reply() -> Result<()> {
     use windows::Win32::{Foundation::*, UI::WindowsAndMessaging::*};
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetProcessTimes(process: isize, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+        fn GetProcessTimes(
+            process: isize,
+            created: *mut u64,
+            exited: *mut u64,
+            kernel: *mut u64,
+            user: *mut u64,
+        ) -> i32;
     }
     #[link(name = "dwmapi")]
     unsafe extern "system" {
-        fn DwmSetWindowAttribute(hwnd: HWND, attribute: u32, value: *const core::ffi::c_void, size: u32) -> i32;
+        fn DwmSetWindowAttribute(
+            hwnd: HWND,
+            attribute: u32,
+            value: *const core::ffi::c_void,
+            size: u32,
+        ) -> i32;
     }
     let cpu_ms = || {
         let (mut created, mut exited, mut kernel, mut user) = (0, 0, 0, 0);
         // SAFETY: -1 is the current-process pseudo-handle; the outputs are live locals.
-        unsafe { GetProcessTimes(-1, &raw mut created, &raw mut exited, &raw mut kernel, &raw mut user) };
+        unsafe {
+            GetProcessTimes(
+                -1,
+                &raw mut created,
+                &raw mut exited,
+                &raw mut kernel,
+                &raw mut user,
+            )
+        };
         (kernel + user) as f64 / 10_000.
     };
-    let env = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
-    let (runs, hidden_secs) = (env("FORGE_RETURN_RUNS", 6) as usize, env("FORGE_RETURN_SECONDS", 12));
-    let output = PathBuf::from(std::env::var_os("FORGE_PERF_DIR").ok_or_else(|| anyhow::anyhow!("FORGE_PERF_DIR is required"))?);
-    anyhow::ensure!(output.is_absolute() && !output.exists(), "Use a fresh absolute fixture directory");
+    let env = |name: &str, default: u64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let (runs, hidden_secs) = (
+        env("FORGE_RETURN_RUNS", 6) as usize,
+        env("FORGE_RETURN_SECONDS", 12),
+    );
+    let output = PathBuf::from(
+        std::env::var_os("FORGE_PERF_DIR")
+            .ok_or_else(|| anyhow::anyhow!("FORGE_PERF_DIR is required"))?,
+    );
+    anyhow::ensure!(
+        output.is_absolute() && !output.exists(),
+        "Use a fresh absolute fixture directory"
+    );
     let (data, project) = (output.join("profile"), output.join("project"));
     std::fs::create_dir_all(&data)?;
     std::fs::create_dir_all(&project)?;
@@ -2482,7 +2573,9 @@ fn native_return_to_app_shows_current_reply() -> Result<()> {
     let runtime = Arc::new(tokio::runtime::Runtime::new()?);
     let history: Vec<Value> = (0..300).map(|i| json!({"method":"item/completed","params":{"item":{
         "type":"agentMessage", "id":format!("m{i}"), "text":format!("Message **{i}**: a creation being revised.\n\n- point\n- another")}}})).collect();
-    let outcome = Arc::new(std::sync::Mutex::new(Err::<(), String>("Return-to-app check did not finish".into())));
+    let outcome = Arc::new(std::sync::Mutex::new(Err::<(), String>(
+        "Return-to-app check did not finish".into(),
+    )));
     let observed = outcome.clone();
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
@@ -2622,5 +2715,9 @@ fn native_return_to_app_shows_current_reply() -> Result<()> {
             cx.update(|cx| cx.quit());
         }).detach();
     });
-    observed.lock().unwrap().clone().map_err(|e| anyhow::anyhow!(e))
+    observed
+        .lock()
+        .unwrap()
+        .clone()
+        .map_err(|e| anyhow::anyhow!(e))
 }

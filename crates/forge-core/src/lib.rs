@@ -338,12 +338,16 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "synchronous", |r| r.get(0))?;
         assert_eq!(sync, 2, "FULL must be restored after a draft save");
-        let checkpoint: u32 = store
-            .0
-            .lock()
-            .unwrap()
-            .pragma_query_value(None, "wal_autocheckpoint", |r| r.get(0))?;
-        assert_eq!(checkpoint, 1000, "Other writes must still checkpoint the WAL");
+        let checkpoint: u32 =
+            store
+                .0
+                .lock()
+                .unwrap()
+                .pragma_query_value(None, "wal_autocheckpoint", |r| r.get(0))?;
+        assert_eq!(
+            checkpoint, 1000,
+            "Other writes must still checkpoint the WAL"
+        );
         Ok(())
     }
     #[test]

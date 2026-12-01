@@ -52,14 +52,27 @@ pub(super) struct Thumbnails {
 
 impl Thumbnails {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        Self { this: cx.weak_entity(), entries: VecDeque::new() }
+        Self {
+            this: cx.weak_entity(),
+            entries: VecDeque::new(),
+        }
     }
 
-    pub fn get(&mut self, reference: &str, size: Size<Pixels>, window: &Window, cx: &mut App) -> Option<Loaded> {
+    pub fn get(
+        &mut self,
+        reference: &str,
+        size: Size<Pixels>,
+        window: &Window,
+        cx: &mut App,
+    ) -> Option<Loaded> {
         const KEEP: usize = 48;
         // Clamped to a positive texture size before the cast.
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let device = |p: Pixels| (f32::from(p) * window.scale_factor()).ceil().clamp(1., 16384.) as u32;
+        let device = |p: Pixels| {
+            (f32::from(p) * window.scale_factor())
+                .ceil()
+                .clamp(1., 16384.) as u32
+        };
         let (width, height) = (device(size.width), device(size.height));
         let modified = (!reference.starts_with("data:"))
             .then(|| std::fs::metadata(reference).and_then(|m| m.modified()).ok())
@@ -71,8 +84,15 @@ impl Thumbnails {
             self.entries.push_back(entry);
             return image;
         }
-        let (this, view, source, loading) = (self.this.clone(), window.current_view(), reference.to_owned(), key);
-        let decoded = cx.background_executor().spawn(async move { thumbnail(&source, width, height) });
+        let (this, view, source, loading) = (
+            self.this.clone(),
+            window.current_view(),
+            reference.to_owned(),
+            key,
+        );
+        let decoded = cx
+            .background_executor()
+            .spawn(async move { thumbnail(&source, width, height) });
         cx.spawn(async move |cx| {
             let image = decoded.await.map_err(Into::into);
             let _ = this.update(cx, |this, cx| {
@@ -95,13 +115,19 @@ impl Thumbnails {
 }
 
 /// A chat image drawn from a thumbnail no larger than `size` (logical pixels).
-pub(super) fn chat_image(reference: &str, thumbnails: &Entity<Thumbnails>, size: Size<Pixels>) -> ImageSource {
+pub(super) fn chat_image(
+    reference: &str,
+    thumbnails: &Entity<Thumbnails>,
+    size: Size<Pixels>,
+) -> ImageSource {
     if reference.starts_with("https://") || reference.starts_with("http://") {
         return reference.to_owned().into();
     }
     let (reference, thumbnails) = (reference.to_owned(), thumbnails.clone());
     ImageSource::Custom(Arc::new(move |window, cx| {
-        thumbnails.update(cx, |thumbnails, cx| thumbnails.get(&reference, size, window, cx))
+        thumbnails.update(cx, |thumbnails, cx| {
+            thumbnails.get(&reference, size, window, cx)
+        })
     }))
 }
 
