@@ -856,23 +856,33 @@ fn native_history_and_import_keep_input_responsive() -> Result<()> {
                 }
                 let import_ms = importing.elapsed().as_secs_f64() * 1000.;
                 if let Some(error) = view.read_with(cx, |this, _| this.error.clone()) { return Err(error); }
-                let session = store.session(&work.id).map_err(|e| e.to_string())?;
                 let expected = format!("Draft {}", "x".repeat(input_draw_ms.len()));
+                // A keystroke that met a busy store is written in the background; it must still land.
+                let mut session = store.session(&work.id).map_err(|e| e.to_string())?;
+                for _ in 0..50 {
+                    if session.draft == expected { break; }
+                    cx.background_executor().timer(Duration::from_millis(100)).await;
+                    session = store.session(&work.id).map_err(|e| e.to_string())?;
+                }
                 if !typed_during_import || input_draw_ms.is_empty() || session.draft != expected {
                     return Err(format!("Typing during import was not preserved: {:?}", session.draft));
                 }
                 if session.attachments.len() != 1 || std::fs::metadata(&session.attachments[0]).map_err(|e| e.to_string())?.len() != 64 * 1024 * 1024 {
                     return Err("Large reference was not fully imported".into());
                 }
+                let input_max_ms = input_draw_ms.iter().copied().fold(0., f64::max);
                 let metrics = json!({
                     "scope":"One unoptimized test-binary native Windows run on an SSD fixture; draw timings are UI dispatch/CPU draw, not GPU presentation. First draw excludes executable loading and model startup. File is a generated warm 64 MiB reference.",
                     "messages":2000, "images":40, "first_draw_ms":first_draw_ms,
                     "history_draw_ms":history_draw_ms, "attach_dispatch_ms":attach_dispatch_ms,
-                    "input_draw_ms":input_draw_ms, "import_ms":import_ms,
+                    "input_draw_ms":input_draw_ms, "input_draw_ms_max":input_max_ms, "import_ms":import_ms,
                     "typed_during_import":typed_during_import, "draft_preserved":true, "reference_bytes":64 * 1024 * 1024,
                 });
                 std::fs::write(output.join("metrics.json"), serde_json::to_vec_pretty(&metrics).unwrap()).map_err(|e| e.to_string())?;
                 eprintln!("{metrics}");
+                if input_max_ms > 50. {
+                    return Err(format!("A keystroke during import took {input_max_ms:.1} ms; the budget is 50 ms"));
+                }
                 Ok(())
             }.await;
             *outcome.lock().unwrap() = check;

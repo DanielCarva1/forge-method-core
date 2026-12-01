@@ -2,6 +2,7 @@
 mod activity;
 mod appearance;
 mod connections;
+mod drafts;
 mod events;
 #[cfg(test)]
 mod journey_tests;
@@ -41,6 +42,7 @@ use std::{
 
 struct Forge {
     store: Arc<Store>,
+    drafts: Arc<drafts::Drafts>,
     data: PathBuf,
     runtime: Arc<tokio::runtime::Runtime>,
     works: Vec<Work>,
@@ -106,10 +108,29 @@ impl Forge {
             }
             if matches!(event, InputEvent::Change) {
                 let text = input.read(cx).value().to_string();
-                if let Some(work) = &this.work
-                    && let Err(e) = this.store.save_draft(&work.id, text)
-                {
-                    this.error = Some(tf!("Draft not saved: {e}", "Rascunho não salvo: {e}"));
+                if let Some(work) = &this.work {
+                    let (saved, start_writer) = this.drafts.save(&this.store, &work.id, text);
+                    if let Err(e) = saved {
+                        this.error = Some(tf!("Draft not saved: {e}", "Rascunho não salvo: {e}"));
+                    }
+                    if start_writer {
+                        let (drafts, store) = (this.drafts.clone(), this.store.clone());
+                        let written = cx
+                            .background_executor()
+                            .spawn(async move { drafts.write_queued(&store) });
+                        cx.spawn(async move |view, cx| {
+                            if let Err(e) = written.await {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.error = Some(tf!(
+                                        "Draft not saved: {e}",
+                                        "Rascunho não salvo: {e}"
+                                    ));
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .detach();
+                    }
                 }
             }
         });
@@ -171,6 +192,7 @@ impl Forge {
             works,
             work,
             input,
+            drafts: Default::default(),
             messages: vec![],
             rx: None,
             commands: None,
@@ -274,9 +296,11 @@ impl Forge {
         }
         if let Some(work) = &self.work {
             let text = self.input.read(cx).value().to_string();
-            if let Err(error) = self.store.update_session(&work.id, |s| {
-                s.draft = text;
-                Ok(())
+            if let Err(error) = self.drafts.flush(&self.store, || {
+                self.store.update_session(&work.id, |s| {
+                    s.draft = text;
+                    Ok(())
+                })
             }) {
                 self.error = Some(tf!(
                     "Couldn't save the draft. The conversation stays open: {error}",
@@ -392,10 +416,12 @@ impl Forge {
         if self.clear_draft || (self.busy && !self.reply_requested) {
             return;
         }
-        let session = self
-            .work
-            .as_ref()
-            .and_then(|w| self.store.session(&w.id).ok());
+        // The host clears the stored draft only when it equals the sent text.
+        let session = self.work.as_ref().and_then(|w| {
+            self.drafts
+                .flush(&self.store, || self.store.session(&w.id))
+                .ok()
+        });
         if session.as_ref().is_some_and(|s| s.pending.is_some()) {
             self.error = Some(tr!("The previous send wasn't confirmed. Reconnect to check the history before sending again.", "O envio anterior não foi confirmado. Reconecte para conferir o histórico antes de reenviar.").into());
             cx.notify();
