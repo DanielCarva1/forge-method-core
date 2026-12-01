@@ -26,6 +26,22 @@ configured Cargo target; older manual observations below have no retained raw re
 | Model flexibility | Model changes preserve the agreement/context without method-specific Forge rules. | Previously exercised with two models in one conversation; not a guarantee for future host protocols. |
 | Independent acceptance | Someone outside development creates, revises, interrupts, resumes and obtains a useful deliverable without technical help. | Pending; cannot be certified by the implementing agent alone. |
 
+## Performance budget
+
+Agreed 2026-12-01 with the maintainer, from common expectations for responsive
+native apps (RAIL, Nielsen's response limits, platform energy guidance). Work on
+performance targets a budget that is missed, instead of open-ended benchmarking.
+Release build, throwaway profile, interleaved runs.
+
+| Budget | Target | Current (2026-12-01) |
+| --- | --- | --- |
+| Typing | every keystroke drawn under 50 ms, typically under 16 ms, also while importing or streaming | typically ~5 ms; **missed**: 170–290 ms spikes during a 64 MiB import |
+| Frames | streaming and scrolling batches under 16 ms | ~10 ms per streaming batch |
+| Startup | usable window under 1 s, also with a large profile | ~0.6 s to a native window; large profile not measured |
+| Return to app | current content on the first frame after Alt+Tab, under 100 ms | not measured |
+| Background | under 1% of a core with no agent activity; agent events are still applied while hidden | 0.39% behind other windows, 0.70% minimized |
+| Memory | about 100 MiB idle; no growth over hours of agent activity | 81 MiB idle; long session not measured |
+
 Select only checks needed for a concrete change. Do not repeat all past journeys,
 run full suites or add a generic evaluator platform as a delivery ritual. New
 claims must name the actual candidate and distinguish source, package, installed
