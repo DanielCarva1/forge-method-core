@@ -13,6 +13,13 @@ impl Render for Conversation {
         #[cfg(test)]
         {
             self.renders += 1;
+            let shown = self.messages.last().map_or(0, |m| m.text.len());
+            self.rendered = Some((std::time::Instant::now(), shown));
+            cx.spawn(async |this, cx| {
+                let at = std::time::Instant::now();
+                let _ = this.update(cx, |this, _| this.drawn = Some(at));
+            })
+            .detach();
         }
         let scale = (f32::from(window.viewport_size().width) / 1700.).clamp(1., 1.35);
         let style = appearance::Style::read(&self.appearance);

@@ -2444,3 +2444,183 @@ fn capture_themes(transient: bool) {
     let failures = observed.lock().unwrap();
     assert!(failures.is_empty(), "{failures:?}");
 }
+
+/// Return to app: a reply streams through the production poll while the window is behind
+/// other windows or minimized, then the window comes back. The window is shown off-screen
+/// as a tool window without a taskbar button, never activated, with DWM transitions off;
+/// activation is the platform's `WM_ACTIVATE` posted to this window only.
+#[test]
+#[cfg(windows)]
+#[ignore = "Return-to-app timing; off-screen, never-activated window; requires a fresh FORGE_PERF_DIR and no host"]
+fn native_return_to_app_shows_current_reply() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::time::Instant;
+    use windows::Win32::{Foundation::*, UI::WindowsAndMessaging::*};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetProcessTimes(process: isize, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+    }
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(hwnd: HWND, attribute: u32, value: *const core::ffi::c_void, size: u32) -> i32;
+    }
+    let cpu_ms = || {
+        let (mut created, mut exited, mut kernel, mut user) = (0, 0, 0, 0);
+        // SAFETY: -1 is the current-process pseudo-handle; the outputs are live locals.
+        unsafe { GetProcessTimes(-1, &raw mut created, &raw mut exited, &raw mut kernel, &raw mut user) };
+        (kernel + user) as f64 / 10_000.
+    };
+    let env = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+    let (runs, hidden_secs) = (env("FORGE_RETURN_RUNS", 6) as usize, env("FORGE_RETURN_SECONDS", 12));
+    let output = PathBuf::from(std::env::var_os("FORGE_PERF_DIR").ok_or_else(|| anyhow::anyhow!("FORGE_PERF_DIR is required"))?);
+    anyhow::ensure!(output.is_absolute() && !output.exists(), "Use a fresh absolute fixture directory");
+    let (data, project) = (output.join("profile"), output.join("project"));
+    std::fs::create_dir_all(&data)?;
+    std::fs::create_dir_all(&project)?;
+    let store = Arc::new(Store::open(&data.join("state.db"))?);
+    store.create(&project, "Return to app")?;
+    let runtime = Arc::new(tokio::runtime::Runtime::new()?);
+    let history: Vec<Value> = (0..300).map(|i| json!({"method":"item/completed","params":{"item":{
+        "type":"agentMessage", "id":format!("m{i}"), "text":format!("Message **{i}**: a creation being revised.\n\n- point\n- another")}}})).collect();
+    let outcome = Arc::new(std::sync::Mutex::new(Err::<(), String>("Return-to-app check did not finish".into())));
+    let observed = outcome.clone();
+    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
+        gpui_kit::init(cx);
+        let (handle, view) = gpui_kit::open_window(WindowOptions {
+            show: false, focus: false,
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(850.))))),
+            ..Default::default()
+        }, cx, |window, cx| cx.new(|cx| Forge::new(data, store, runtime, window, cx))).unwrap();
+        let (tx, rx) = mpsc::channel::<Event>();
+        let hwnd = handle.update(cx, |_, window, cx| {
+            view.update(cx, |this, cx| {
+                this.ready = true;
+                for event in history { this.protocol_event(&event); }
+                this.rx = Some(rx);
+                this.publish(cx);
+            });
+            match raw_window_handle::HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
+                Ok(raw_window_handle::RawWindowHandle::Win32(h)) => HWND(h.hwnd.get() as _),
+                _ => panic!("No Win32 window handle"),
+            }
+        }).unwrap();
+        // SAFETY: plain Win32 calls on this test's own live window handle.
+        unsafe {
+            let disabled: i32 = 1;
+            // DWMWA_TRANSITIONS_FORCEDISABLED: no minimize/restore animation.
+            DwmSetWindowAttribute(hwnd, 3, (&raw const disabled).cast(), 4);
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_TOOLWINDOW.0 as isize);
+            let right = GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let _ = SetWindowPos(hwnd, Some(HWND_BOTTOM), right + 400, 0, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        }
+        let activate = move |active: bool| {
+            // SAFETY: posts the platform's activation message to this test's own window.
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_ACTIVATE, WPARAM(usize::from(active)), LPARAM(0)) };
+        };
+        cx.spawn(async move |cx| {
+            let check = async {
+                let conversation = view.read_with(cx, |this, _| this.panes.as_ref().map(|p| p.conversation.clone())).ok_or("No conversation pane")?;
+                let rendered = |cx: &mut AsyncApp| conversation.read_with(cx, |c, _| (c.renders, c.rendered, c.drawn));
+                let shown = |cx: &mut AsyncApp| view.read_with(cx, |this, _| this.messages.last().map_or(0, |m| m.text.len()));
+                cx.background_executor().timer(Duration::from_millis(1000)).await;
+                if rendered(cx).0 == 0 { return Err("The shown window never rendered".to_string()); }
+                // A person has used the window before switching away: pay first activation once.
+                for active in [true, false] {
+                    activate(active);
+                    cx.background_executor().timer(Duration::from_millis(500)).await;
+                }
+                let mut results: std::collections::BTreeMap<&str, Vec<Value>> = Default::default();
+                for run in 0..runs * 2 {
+                    let state = if run % 2 == 0 { "behind" } else { "minimized" };
+                    if state == "minimized" {
+                        // SAFETY: minimizes this test's own window without activating anything.
+                        let _ = unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE) };
+                    }
+                    cx.background_executor().timer(Duration::from_millis(500)).await;
+                    // SAFETY: reads this test's own window state.
+                    if (state == "minimized") != unsafe { IsIconic(hwnd) }.as_bool() { return Err(format!("{state}: window state not reached")); }
+                    // The agent feed: ~33-byte deltas every 10 ms through the production channel and 60 ms poll.
+                    let (sent, stop) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+                    let feed = std::thread::spawn({
+                        let (tx, sent, stop, id) = (tx.clone(), sent.clone(), stop.clone(), format!("reply-{run}"));
+                        move || {
+                            let mut n = 0;
+                            while !stop.load(Relaxed) {
+                                // Paragraphs of ~10 deltas, so a long reply splits into rows as real markdown does.
+                                let delta = format!("Token {n:05} of a long **reply**.{}", if n % 10 == 9 { "\n\n" } else { " " });
+                                let len = delta.len();
+                                if tx.send(Event::Protocol(json!({"method":"item/agentMessage/delta","params":{"itemId":id,"delta":delta}}))).is_err() { break; }
+                                sent.fetch_add(len, Relaxed);
+                                n += 1;
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                        }
+                    });
+                    let (cpu, wall, renders) = (cpu_ms(), Instant::now(), rendered(cx).0);
+                    cx.background_executor().timer(Duration::from_secs(hidden_secs)).await;
+                    let hidden_cpu_pct = (cpu_ms() - cpu) / wall.elapsed().as_secs_f64() / 10.;
+                    let hidden_renders = rendered(cx).0 - renders;
+                    // SAFETY: reads this test's own window state.
+                    let iconic = unsafe { IsIconic(hwnd) }.as_bool();
+                    // The moment of return: what the model holds and what the last frame showed.
+                    let (model, before) = (shown(cx), rendered(cx).1);
+                    let backlog = sent.load(Relaxed).saturating_sub(model);
+                    let t0 = Instant::now();
+                    if state == "minimized" {
+                        // SAFETY: restores this test's own window without activating it.
+                        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                    }
+                    activate(true);
+                    let mut first = None;
+                    while t0.elapsed() < Duration::from_secs(2) {
+                        if let (_, Some((at, len)), Some(drawn)) = rendered(cx) && at > t0 && drawn > at {
+                            first = Some(((at - t0).as_secs_f64() * 1000., (drawn - t0).as_secs_f64() * 1000., len));
+                            break;
+                        }
+                        cx.background_executor().timer(Duration::from_millis(1)).await;
+                    }
+                    stop.store(true, Relaxed);
+                    feed.join().map_err(|_| "Feed thread panicked")?;
+                    let (render_ms, frame_done_ms, first_len) = first.ok_or(format!("{state}: no frame within 2 s of return"))?;
+                    let (before_at, before_len) = before.ok_or("No frame before return")?;
+                    // The first frame drawn after return holds everything applied before it. Behind other
+                    // windows the compositor meanwhile shows the last frame drawn while hidden (lag reported).
+                    let current = first_len >= model;
+                    results.entry(state).or_default().push(json!({
+                        "first_frame_render_ms": render_ms, "first_frame_presented_ms": frame_done_ms,
+                        "first_frame_len": first_len, "model_len_at_return": model, "last_frame_lag_bytes_at_return": (hidden_renders > 0).then(|| model.saturating_sub(before_len)),
+                        "last_frame_age_ms_at_return": (t0 - before_at).as_secs_f64() * 1000., "unpolled_bytes_at_return": backlog,
+                        "content_current": current, "iconic_at_return": iconic, "hidden_cpu_pct_of_core": hidden_cpu_pct, "hidden_renders": hidden_renders,
+                    }));
+                    cx.background_executor().timer(Duration::from_millis(300)).await;
+                    if shown(cx) != sent.load(Relaxed) { return Err(format!("{state}: reply not applied intact")); }
+                    activate(false);
+                    cx.background_executor().timer(Duration::from_millis(300)).await;
+                }
+                let summary: serde_json::Map<String, Value> = results.iter().map(|(state, runs)| {
+                    let stat = |key: &str| { let mut v: Vec<f64> = runs.iter().map(|r| r[key].as_f64().unwrap_or(0.)).collect(); v.sort_by(f64::total_cmp); json!({"median": v[v.len() / 2], "max": v[v.len() - 1]}) };
+                    ((*state).to_string(), json!({
+                        "n": runs.len(), "content_current": runs.iter().filter(|r| r["content_current"] == true).count(),
+                        "first_frame_render_ms": stat("first_frame_render_ms"), "first_frame_presented_ms": stat("first_frame_presented_ms"),
+                        "hidden_cpu_pct_of_core": stat("hidden_cpu_pct_of_core"), "hidden_renders": stat("hidden_renders"),
+                        "last_frame_age_ms_at_return": stat("last_frame_age_ms_at_return"), "runs": runs,
+                    }))
+                }).collect();
+                let metrics = json!({
+                    "scope": format!("Off-screen 1280x850 tool window, never activated, DWM transitions off; 300-message history; per run a markdown reply streams as ~33-byte deltas every 10 ms (a paragraph per 10) through the production channel and 60 ms poll for {hidden_secs} s behind or minimized, then SW_SHOWNOACTIVATE (minimized) and a posted WM_ACTIVATE. Render times are when the conversation pane rendered; 'done' is the first main-thread turn after that frame was drawn and presented (the compositor shows it at the next vsync). CPU is process-wide."),
+                    "states": summary,
+                });
+                std::fs::write(output.join("metrics.json"), serde_json::to_vec_pretty(&metrics).unwrap()).map_err(|e| e.to_string())?;
+                eprintln!("{metrics}");
+                for (state, runs) in &results {
+                    if runs.iter().any(|r| r["content_current"] != true) { return Err(format!("{state}: a stale frame was shown on return")); }
+                }
+                Ok(())
+            }.await;
+            *outcome.lock().unwrap() = check;
+            cx.update(|cx| cx.quit());
+        }).detach();
+    });
+    observed.lock().unwrap().clone().map_err(|e| anyhow::anyhow!(e))
+}

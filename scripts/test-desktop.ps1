@@ -1,7 +1,7 @@
 #requires -Version 7.0
 [CmdletBinding()]
 param(
-    [ValidateSet('Independent', 'Layout', 'Conversation', 'Models', 'Activity', 'Connection', 'Providers', 'Preview', 'Journey', 'LiveJourney', 'Recovery', 'Performance', 'Streaming', 'LongSession')]
+    [ValidateSet('Independent', 'Layout', 'Conversation', 'Models', 'Activity', 'Connection', 'Providers', 'Preview', 'Journey', 'LiveJourney', 'Recovery', 'Performance', 'Streaming', 'LongSession', 'ReturnToApp')]
     [string[]]$Area = @('Independent', 'Layout', 'Conversation', 'Models', 'Activity', 'Connection', 'Providers', 'Preview', 'Journey', 'Recovery'),
     [ValidateRange(10, 600)][int]$TimeoutSeconds = 120,
     [switch]$Online
@@ -24,6 +24,7 @@ $checks = [ordered]@{
     Performance = 'ui_tests::native_history_and_import_keep_input_responsive'
     Streaming = 'ui_tests::native_streaming_reply_keeps_input_responsive'
     LongSession = 'ui_tests::native_long_session_keeps_memory_and_input_flat'
+    ReturnToApp = 'ui_tests::native_return_to_app_shows_current_reply'
 }
 $selected = @($Area | Select-Object -Unique)
 if (-not $IsWindows) { throw 'The desktop automation runner currently requires Windows.' }
@@ -121,14 +122,14 @@ try {
     foreach ($name in $selected) {
         Write-Host "Testing $name..."
         $arguments = @($checks[$name], '--exact', '--nocapture', '--test-threads=1', '--color=never')
-        if ($name -in @('Preview', 'Journey', 'LiveJourney', 'Recovery', 'Providers', 'Performance', 'Streaming', 'LongSession')) { $arguments += '--ignored' }
+        if ($name -in @('Preview', 'Journey', 'LiveJourney', 'Recovery', 'Providers', 'Performance', 'Streaming', 'LongSession', 'ReturnToApp')) { $arguments += '--ignored' }
         $savedLive = [Environment]::GetEnvironmentVariable('FORGE_LIVE_JOURNEY', 'Process')
         $savedPerf = [Environment]::GetEnvironmentVariable('FORGE_PERF_DIR', 'Process')
-        $measured = $name -in @('Performance', 'Streaming', 'LongSession')
+        $measured = $name -in @('Performance', 'Streaming', 'LongSession', 'ReturnToApp')
         try {
             [Environment]::SetEnvironmentVariable('FORGE_LIVE_JOURNEY', $(if ($name -eq 'LiveJourney') { '1' } else { $null }), 'Process')
             [Environment]::SetEnvironmentVariable('FORGE_PERF_DIR', $(if ($measured) { Join-Path $scratch $name.ToLower() } else { $null }), 'Process')
-            $limit = if ($name -eq 'LiveJourney' -and -not $PSBoundParameters.ContainsKey('TimeoutSeconds')) { 600 } else { $TimeoutSeconds }
+            $limit = if ($PSBoundParameters.ContainsKey('TimeoutSeconds')) { $TimeoutSeconds } elseif ($name -eq 'LiveJourney') { 600 } elseif ($name -eq 'ReturnToApp') { 300 } else { $TimeoutSeconds }
             $run = Invoke-CheckedProcess $binary $arguments $limit
         } finally {
             [Environment]::SetEnvironmentVariable('FORGE_LIVE_JOURNEY', $savedLive, 'Process')

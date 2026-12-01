@@ -68,6 +68,12 @@ pub(super) struct Conversation {
     pub thumbnails: Entity<media::Thumbnails>,
     #[cfg(test)]
     pub renders: usize,
+    /// When the last frame rendered and the length of the last message it showed.
+    #[cfg(test)]
+    pub rendered: Option<(std::time::Instant, usize)>,
+    /// The first main-thread turn after that frame finished drawing and presenting.
+    #[cfg(test)]
+    pub drawn: Option<std::time::Instant>,
 }
 impl Deref for Conversation {
     type Target = ConversationModel;
@@ -192,6 +198,10 @@ impl Panes {
                 thumbnails: cx.new(media::Thumbnails::new),
                 #[cfg(test)]
                 renders: 0,
+                #[cfg(test)]
+                rendered: None,
+                #[cfg(test)]
+                drawn: None,
             }),
             result: cx.new(|cx| ResultPane::new(app, owner.clone(), cx)),
             creations: cx.new(|_| Creations {
