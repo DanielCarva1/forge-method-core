@@ -291,6 +291,9 @@ fn independent_panes_update_together_without_invalidating_siblings(cx: &mut Test
                 result.preview = preview::Preview::text("Live text".into(), "Initial".into());
                 cx.notify();
             });
+            // A new selectable message redraws the window once (gpui-base restores
+            // selection paint order); isolation applies to streaming into it.
+            app.protocol_event(&json!({"method":"item/agentMessage/delta","params":{"itemId":"stream","delta":"Start "}}));
             app.publish(cx);
             cx.notify();
         })
