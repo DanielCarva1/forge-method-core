@@ -227,9 +227,27 @@ impl Store {
     /// typing for hundreds of ms under disk load. An app crash keeps the draft; an
     /// OS crash may lose the last keystrokes. Every other write stays fully synced.
     pub fn save_draft(&self, id: &str, text: String) -> Result<()> {
-        let mut conn = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::write_draft(
+            &mut self.0.lock().unwrap_or_else(PoisonError::into_inner),
+            id,
+            text,
+        )
+    }
+
+    /// Like `save_draft`, but returns `None` without writing while another write
+    /// holds the store, so the UI thread never waits behind a fully synced commit.
+    pub fn try_save_draft(&self, id: &str, text: &str) -> Option<Result<()>> {
+        let mut conn = match self.0.try_lock() {
+            Ok(conn) => conn,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(Self::write_draft(&mut conn, id, text.to_owned()))
+    }
+
+    fn write_draft(conn: &mut Connection, id: &str, text: String) -> Result<()> {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        let saved = Self::write_session(&mut conn, id, |s| {
+        let saved = Self::write_session(conn, id, |s| {
             s.draft = text;
             Ok(())
         });
@@ -316,6 +334,19 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "synchronous", |r| r.get(0))?;
         assert_eq!(sync, 2, "FULL must be restored after a draft save");
+        Ok(())
+    }
+    #[test]
+    fn try_draft_save_skips_a_busy_store_without_writing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("state.db"))?;
+        let work = store.create(dir.path(), "Poem")?;
+        let busy = store.0.lock().unwrap();
+        assert!(store.try_save_draft(&work.id, "Typed").is_none());
+        drop(busy);
+        assert_eq!(store.session(&work.id)?.draft, "");
+        store.try_save_draft(&work.id, "Typed").unwrap()?;
+        assert_eq!(store.session(&work.id)?.draft, "Typed");
         Ok(())
     }
     #[test]
