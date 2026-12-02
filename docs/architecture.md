@@ -51,9 +51,12 @@ application data, not duplicated per view. See [ADR 004](adr/004-independent-gpu
 Before sending a message, Forge persists an uncertain-send marker. Definite host
 acceptance clears it. Unknown results are reconciled through the host's history;
 reconnection does not blindly resend effects. Drafts and message attachments are
-saved independently of work revisions. Keystroke drafts skip the flush and, while
-another write holds the store, are queued to a background writer in keystroke order;
-send, close and switching conversations flush that queue first. Thread identity and folder are checked
+saved independently of work revisions. Keystroke drafts skip the flush and are always
+queued to a background writer (newest wins, keystroke order); send, close and switching
+conversations flush that queue first. Reads use a second SQLite connection on the same
+WAL database, so the 60 ms poll never waits for a write; read-modify-writes stay on the
+writer. Do not move draft writes or reads back onto the UI thread's writer lock: under
+disk load one write took 14-264 ms. Thread identity and folder are checked
 before resuming. There is no second persistent conversation database.
 
 The marker's optional context records a pre-send user-message boundary and expected
