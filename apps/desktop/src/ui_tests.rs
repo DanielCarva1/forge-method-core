@@ -3082,6 +3082,7 @@ fn native_preview_latency_is_fast() -> Result<()> {
                     let edit = async |cx: &mut AsyncApp, file: &str, wait: Duration| -> Result<(), String> {
                         let path = project.join(file).to_string_lossy().into_owned();
                         handle.update(cx, |_, _, cx| view.update(cx, |this, cx| {
+                            this.protocol_event(&json!({"method":"turn/started","params":{"turn":{"id":"turn"}}}));
                             this.protocol_event(&json!({"method":"forge/toolActivity","params":{"toolCallId":file,"kind":"edit","locations":[{"path":path}],"status":"in_progress"}}));
                             this.follow_preview(cx);
                         })).map_err(|e| e.to_string())?;
