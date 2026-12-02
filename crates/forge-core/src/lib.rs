@@ -65,7 +65,11 @@ pub struct Session {
     pub pending_context: Option<PendingContext>,
 }
 
-pub struct Store(Mutex<Connection>);
+/// A writer connection and a reader connection on the same WAL database. Reads
+/// never wait for a write: a background draft write held the one connection for
+/// 14-264 ms on a loaded machine, and the UI reads the session on every poll.
+/// Reads see the last committed write; read-modify-writes stay on the writer.
+pub struct Store(Mutex<Connection>, Mutex<Connection>);
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -83,7 +87,9 @@ impl Store {
             CREATE TABLE IF NOT EXISTS revision (id TEXT NOT NULL REFERENCES work(id), revision INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(id, revision));
             CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY REFERENCES work(id), body TEXT NOT NULL);
             PRAGMA user_version=1;")?;
-        Ok(Self(Mutex::new(conn)))
+        let reader = Connection::open(path)?;
+        reader.busy_timeout(Duration::from_secs(5))?;
+        Ok(Self(Mutex::new(conn), Mutex::new(reader)))
     }
 
     pub fn create(&self, root: &Path, objective: &str) -> Result<Work> {
@@ -107,7 +113,7 @@ impl Store {
     }
 
     pub fn list(&self) -> Result<Vec<Work>> {
-        let conn = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let conn = self.1.lock().unwrap_or_else(PoisonError::into_inner);
         let mut stmt = conn.prepare("SELECT body FROM work ORDER BY rowid DESC")?;
         stmt.query_map([], |r| r.get::<_, String>(0))?
             .map(|r| Ok(serde_json::from_str(&r?)?))
@@ -128,7 +134,7 @@ impl Store {
     }
 
     pub fn read(&self, id: &str) -> Result<Work> {
-        let conn = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let conn = self.1.lock().unwrap_or_else(PoisonError::into_inner);
         let body: String =
             conn.query_row("SELECT body FROM work WHERE id=?1", [id], |r| r.get(0))?;
         Ok(serde_json::from_str(&body)?)
@@ -196,7 +202,7 @@ impl Store {
     }
 
     pub fn history(&self, id: &str) -> Result<Vec<Work>> {
-        let conn = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let conn = self.1.lock().unwrap_or_else(PoisonError::into_inner);
         let mut stmt = conn.prepare("SELECT body FROM revision WHERE id=?1 ORDER BY revision")?;
         stmt.query_map([id], |r| r.get::<_, String>(0))?
             .map(|r| Ok(serde_json::from_str(&r?)?))
@@ -204,7 +210,7 @@ impl Store {
     }
 
     pub fn session(&self, id: &str) -> Result<Session> {
-        let conn = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let conn = self.1.lock().unwrap_or_else(PoisonError::into_inner);
         let value: Option<String> = conn
             .query_row("SELECT body FROM session WHERE id=?1", [id], |r| r.get(0))
             .optional()?;
@@ -232,17 +238,6 @@ impl Store {
             id,
             text,
         )
-    }
-
-    /// Like `save_draft`, but returns `None` without writing while another write
-    /// holds the store, so the UI thread never waits behind a fully synced commit.
-    pub fn try_save_draft(&self, id: &str, text: &str) -> Option<Result<()>> {
-        let mut conn = match self.0.try_lock() {
-            Ok(conn) => conn,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return None,
-        };
-        Some(Self::write_draft(&mut conn, id, text.to_owned()))
     }
 
     /// A draft write never runs the WAL checkpoint: its disk flush took up to 400 ms
@@ -351,16 +346,21 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn try_draft_save_skips_a_busy_store_without_writing() -> Result<()> {
+    fn reads_do_not_wait_for_a_write_and_see_only_committed_data() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Store::open(&dir.path().join("state.db"))?;
         let work = store.create(dir.path(), "Poem")?;
-        let busy = store.0.lock().unwrap();
-        assert!(store.try_save_draft(&work.id, "Typed").is_none());
-        drop(busy);
-        assert_eq!(store.session(&work.id)?.draft, "");
-        store.try_save_draft(&work.id, "Typed").unwrap()?;
-        assert_eq!(store.session(&work.id)?.draft, "Typed");
+        store.save_draft(&work.id, "Committed".into())?;
+        // A write in progress holds the writer: it has not committed yet.
+        let writer = store.0.lock().unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE; UPDATE session SET body='{}';")?;
+        assert_eq!(store.session(&work.id)?.draft, "Committed");
+        assert_eq!(store.read(&work.id)?.objective, "Poem");
+        assert_eq!(store.list()?.len(), 1);
+        writer.execute_batch("ROLLBACK;")?;
+        drop(writer);
+        store.save_draft(&work.id, "Newer".into())?;
+        assert_eq!(store.session(&work.id)?.draft, "Newer");
         Ok(())
     }
     #[test]
