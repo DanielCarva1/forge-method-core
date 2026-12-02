@@ -3160,6 +3160,19 @@ fn native_preview_latency_is_fast() -> Result<()> {
                     edit(cx, "note.txt", turn).await?;
                     let (count, private, working) = browsers()?;
                     turn_browsers.push(json!({"processes": count, "private_mib": private, "working_set_mib": working}));
+                    if std::env::var_os("FORGE_PREVIEW_TURN_END").is_some() {
+                        // The turn ends without a preview; the page is edited in the next turn.
+                        handle.update(cx, |_, _, cx| view.update(cx, |this, cx| {
+                            this.protocol_event(&json!({"method":"turn/completed","params":{"turn":{"status":"completed"}}}));
+                            this.follow_preview(cx);
+                        })).map_err(|e| e.to_string())?;
+                        for _ in 0..90 {
+                            handle.update(cx, |_, window, cx| window.draw(cx).clear(cx)).map_err(|e| e.to_string())?;
+                            cx.background_executor().timer(Duration::from_millis(16)).await;
+                        }
+                        let (count, private, working) = browsers()?;
+                        turn_browsers.push(json!({"after_turn": true, "processes": count, "private_mib": private, "working_set_mib": working}));
+                    }
                     edit(cx, "index.html", lead).await?;
                     // Draws as the compositor would, asks the page what it shows, and returns when it is `expected`.
                     let until_shown = async |cx: &mut AsyncApp, expected: &str, since: Instant| -> Result<f64, String> {
