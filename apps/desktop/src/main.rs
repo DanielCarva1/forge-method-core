@@ -108,29 +108,23 @@ impl Forge {
             }
             if matches!(event, InputEvent::Change) {
                 let text = input.read(cx).value().to_string();
-                if let Some(work) = &this.work {
-                    let (saved, start_writer) = this.drafts.save(&this.store, &work.id, text);
-                    if let Err(e) = saved {
-                        this.error = Some(tf!("Draft not saved: {e}", "Rascunho não salvo: {e}"));
-                    }
-                    if start_writer {
-                        let (drafts, store) = (this.drafts.clone(), this.store.clone());
-                        let written = cx
-                            .background_executor()
-                            .spawn(async move { drafts.write_queued(&store) });
-                        cx.spawn(async move |view, cx| {
-                            if let Err(e) = written.await {
-                                let _ = view.update(cx, |this, cx| {
-                                    this.error = Some(tf!(
-                                        "Draft not saved: {e}",
-                                        "Rascunho não salvo: {e}"
-                                    ));
-                                    cx.notify();
-                                });
-                            }
-                        })
-                        .detach();
-                    }
+                if let Some(work) = &this.work
+                    && this.drafts.save(&work.id, text)
+                {
+                    let (drafts, store) = (this.drafts.clone(), this.store.clone());
+                    let written = cx
+                        .background_executor()
+                        .spawn(async move { drafts.write_queued(&store) });
+                    cx.spawn(async move |view, cx| {
+                        if let Err(e) = written.await {
+                            let _ = view.update(cx, |this, cx| {
+                                this.error =
+                                    Some(tf!("Draft not saved: {e}", "Rascunho não salvo: {e}"));
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .detach();
                 }
             }
         });

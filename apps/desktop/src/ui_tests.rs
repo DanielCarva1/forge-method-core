@@ -869,7 +869,7 @@ fn native_history_and_import_keep_input_responsive() -> Result<()> {
                 let import_ms = importing.elapsed().as_secs_f64() * 1000.;
                 if let Some(error) = view.read_with(cx, |this, _| this.error.clone()) { return Err(error); }
                 let expected = format!("Draft {}", "x".repeat(input_draw_ms.len()));
-                // A keystroke that met a busy store is written in the background; it must still land.
+                // Keystroke drafts are written in the background; the last one must still land.
                 let mut session = store.session(&work.id).map_err(|e| e.to_string())?;
                 for _ in 0..50 {
                     if session.draft == expected { break; }
@@ -1114,7 +1114,13 @@ fn native_streaming_reply_keeps_input_responsive() -> Result<()> {
                         "batch_ms": raw,
                     }));
                 }
-                let draft = store.session(&work.id).map_err(|e| e.to_string())?.draft;
+                // Keystroke drafts are written in the background; the last one must still land.
+                let mut draft = String::new();
+                for _ in 0..50 {
+                    draft = store.session(&work.id).map_err(|e| e.to_string())?.draft;
+                    if draft == "x".repeat(keystrokes) { break; }
+                    cx.background_executor().timer(Duration::from_millis(100)).await;
+                }
                 if draft != "x".repeat(keystrokes) { return Err(format!("Typing during streaming was not preserved: {} of {keystrokes}", draft.len())); }
                 let metrics = json!({
                     "scope":"One native Windows run with a hidden 1600x1000 window; 2,000-message history, then a ~100 KB markdown reply as 3,000 deltas in batches of 15 (production poll: protocol_event, publish, one keystroke, draw), 60 ms apart. Times are CPU dispatch/draw, not GPU presentation; CPU and allocations are process-wide.",
@@ -2258,6 +2264,7 @@ fn clipboard_and_file_drop_attach_images_without_losing_text_or_draft(cx: &mut T
         cx.write_to_clipboard(ClipboardItem::new_string(" plain text".into()));
         window.dispatch_action(Box::new(gpui_kit::component::input::Paste), cx);
     });
+    visual.run_until_parked();
     assert!(
         store
             .session(&work.id)
@@ -3241,4 +3248,42 @@ fn native_preview_latency_is_fast() -> Result<()> {
         .unwrap()
         .clone()
         .map_err(|e| anyhow::anyhow!(e))
+}
+
+#[gpui_kit::test]
+fn queued_drafts_are_flushed_before_switching_and_closing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+    let other = store.create(dir.path(), "Other").unwrap();
+    let work = store.create(dir.path(), "Typed").unwrap();
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    cx.update(gpui_kit::init);
+    let mut view = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let forge = cx.new(|cx| Forge::new(dir.path().into(), store.clone(), runtime, window, cx));
+        view = Some(forge.clone());
+        gpui_kit::base::Root::new(forge, window, cx)
+    });
+    let view = view.unwrap();
+    let typed = |text: &'static str, visual: &mut VisualTestContext| {
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.input.update(cx, |input, cx| {
+                    input.set_value(text, window, cx);
+                    cx.emit(InputEvent::Change);
+                });
+            })
+        });
+    };
+    // The background writer never runs here: nothing parks until the checks.
+    typed("Before switching", visual);
+    assert_eq!(store.session(&work.id).unwrap().draft, "");
+    visual.update(|window, cx| view.update(cx, |this, cx| this.select(other.clone(), window, cx)));
+    assert_eq!(store.session(&work.id).unwrap().draft, "Before switching");
+    typed("Before closing", visual);
+    assert!(visual.update(|_, cx| view.update(cx, |this, cx| this.request_close(cx))));
+    assert_eq!(store.session(&other.id).unwrap().draft, "Before closing");
+    visual.run_until_parked();
+    assert_eq!(store.session(&work.id).unwrap().draft, "Before switching");
+    assert_eq!(store.session(&other.id).unwrap().draft, "Before closing");
 }
