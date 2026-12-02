@@ -78,7 +78,7 @@ struct Forge {
     panes: Option<panes::Panes>,
     chrome: (Option<String>, bool, serde_json::Value),
     result_chrome: (Option<EntityId>, Option<String>, String, bool),
-    _input_subscription: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 impl Forge {
@@ -97,6 +97,11 @@ impl Forge {
                 ))
                 .submit_on_enter(true)
                 .auto_grow(1, 2)
+        });
+        // Quitting writes keystroke drafts still queued for the background writer.
+        let quit = cx.on_app_quit(|this, cx| {
+            this.save_draft(cx);
+            async {}
         });
         let owner = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
@@ -226,7 +231,7 @@ impl Forge {
             chrome: (None, false, serde_json::Value::Null),
             result_chrome: (None, None, String::new(), false),
             scroll,
-            _input_subscription: subscription,
+            _subscriptions: [subscription, quit],
         };
         app.panes = Some(panes::Panes::new(&app, cx));
         cx.observe_self(Forge::publish).detach();
@@ -284,25 +289,24 @@ impl Forge {
         self.queued = None;
     }
     fn save_draft(&mut self, cx: &mut Context<Self>) -> bool {
-        // An acknowledged send may still be waiting for the next render to clear the input.
-        if self.clear_draft {
-            return true;
-        }
-        if let Some(work) = &self.work {
-            let text = self.input.read(cx).value().to_string();
-            if let Err(error) = self.drafts.flush(&self.store, || {
-                self.store.update_session(&work.id, |s| {
+        // An acknowledged send may still be waiting for the next render to clear the
+        // input: keep its text out, but still write keystrokes queued since.
+        let text = (!self.clear_draft).then(|| self.input.read(cx).value().to_string());
+        if let Some(work) = &self.work
+            && let Err(error) = self.drafts.flush(&self.store, || match text {
+                Some(text) => self.store.update_session(&work.id, |s| {
                     s.draft = text;
                     Ok(())
-                })
-            }) {
-                self.error = Some(tf!(
-                    "Couldn't save the draft. The conversation stays open: {error}",
-                    "Não foi possível salvar o rascunho. A conversa continua aberta: {error}"
-                ));
-                cx.notify();
-                return false;
-            }
+                }),
+                None => Ok(()),
+            })
+        {
+            self.error = Some(tf!(
+                "Couldn't save the draft. The conversation stays open: {error}",
+                "Não foi possível salvar o rascunho. A conversa continua aberta: {error}"
+            ));
+            cx.notify();
+            return false;
         }
         true
     }
@@ -411,11 +415,19 @@ impl Forge {
             return;
         }
         // The host clears the stored draft only when it equals the sent text.
-        let session = self.work.as_ref().and_then(|w| {
-            self.drafts
-                .flush(&self.store, || self.store.session(&w.id))
-                .ok()
-        });
+        let flushed = self
+            .work
+            .as_ref()
+            .map(|w| self.drafts.flush(&self.store, || self.store.session(&w.id)));
+        let session = match flushed.transpose() {
+            Ok(session) => session,
+            Err(e) => {
+                // Nothing is sent; the text stays in the composer.
+                self.error = Some(tf!("Draft not saved: {e}", "Rascunho não salvo: {e}"));
+                cx.notify();
+                return;
+            }
+        };
         if session.as_ref().is_some_and(|s| s.pending.is_some()) {
             self.error = Some(tr!("The previous send wasn't confirmed. Reconnect to check the history before sending again.", "O envio anterior não foi confirmado. Reconecte para conferir o histórico antes de reenviar.").into());
             cx.notify();

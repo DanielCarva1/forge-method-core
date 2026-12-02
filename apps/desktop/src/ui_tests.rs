@@ -3286,4 +3286,21 @@ fn queued_drafts_are_flushed_before_switching_and_closing(cx: &mut TestAppContex
     visual.run_until_parked();
     assert_eq!(store.session(&work.id).unwrap().draft, "Before switching");
     assert_eq!(store.session(&other.id).unwrap().draft, "Before closing");
+    // Right after an acknowledged send the composer's old text stays out, but a
+    // keystroke queued since is still written on close.
+    visual.update(|_, cx| view.update(cx, |this, _| this.clear_draft = true));
+    typed("Typed after sending", visual);
+    assert!(visual.update(|_, cx| view.update(cx, |this, cx| this.request_close(cx))));
+    assert_eq!(
+        store.session(&other.id).unwrap().draft,
+        "Typed after sending"
+    );
+    // Quitting the app writes what is still queued.
+    visual.update(|_, cx| view.update(cx, |this, _| this.clear_draft = false));
+    typed("Typed before quitting", visual);
+    cx.quit();
+    assert_eq!(
+        store.session(&other.id).unwrap().draft,
+        "Typed before quitting"
+    );
 }
