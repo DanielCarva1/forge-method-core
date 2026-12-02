@@ -168,7 +168,7 @@ fn run(live: bool) -> Result<()> {
         }, cx, |window, cx| cx.new(|cx| Forge::new(data.clone(), store.clone(), runtime, window, cx))).unwrap();
         let mut fixture = None;
         let work = handle.update(cx, |_, window, cx| view.update(cx, |app, cx| {
-            window.resize(size(px(1600.), px(1000.))); window.bounds_changed(cx);
+            crate::ui_tests::resize_without_activating(window, cx, size(px(1600.), px(1000.))); window.bounds_changed(cx);
             app.create(None, window, cx);
             let work = app.work.clone().unwrap();
             app.attach_paths(&work.id, std::slice::from_ref(&reference), window, cx);

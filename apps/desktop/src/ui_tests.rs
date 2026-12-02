@@ -797,7 +797,7 @@ fn native_history_and_import_keep_input_responsive() -> Result<()> {
             ..Default::default()
         }, cx, |window, cx| cx.new(|cx| Forge::new(data, store.clone(), runtime, window, cx))).unwrap();
         handle.update(cx, |_, window, cx| {
-            window.resize(size(px(1600.), px(1000.)));
+            resize_without_activating(window, cx, size(px(1600.), px(1000.)));
             window.bounds_changed(cx);
             window.draw(cx).clear(cx);
         }).unwrap();
@@ -1046,7 +1046,7 @@ fn native_streaming_reply_keeps_input_responsive() -> Result<()> {
             ..Default::default()
         }, cx, |window, cx| cx.new(|cx| Forge::new(data, store.clone(), runtime, window, cx))).unwrap();
         handle.update(cx, |_, window, cx| {
-            window.resize(size(px(1600.), px(1000.)));
+            resize_without_activating(window, cx, size(px(1600.), px(1000.)));
             window.bounds_changed(cx);
             view.update(cx, |this, cx| {
                 this.ready = true;
@@ -1089,6 +1089,8 @@ fn native_streaming_reply_keeps_input_responsive() -> Result<()> {
                         bytes.push((ALLOCATED_BYTES.load(Relaxed) - size) as f64);
                         keystrokes += 1;
                         cx.background_executor().timer(Duration::from_millis(60)).await;
+                        // An active hidden window can take the user's keyboard and type into the draft.
+                        if own_window_is_active() { return Err(format!("{name}: the hidden window became active")); }
                     }
                     let cpu = cpu_ms() - cpu;
                     let (text, top) = view.read_with(cx, |this, _| (this.messages.last().map(|m| m.text.clone()), this.scroll.logical_scroll_top().item_ix));
@@ -1245,7 +1247,7 @@ fn native_long_session_keeps_memory_and_input_flat() -> Result<()> {
             ..Default::default()
         }, cx, |window, cx| cx.new(|cx| Forge::new(data, store.clone(), runtime, window, cx))).unwrap();
         handle.update(cx, |_, window, cx| {
-            window.resize(size(px(1600.), px(1000.)));
+            resize_without_activating(window, cx, size(px(1600.), px(1000.)));
             window.bounds_changed(cx);
             view.update(cx, |this, cx| this.input.focus_handle(cx).focus(window, cx));
             window.draw(cx).clear(cx);
@@ -1399,7 +1401,7 @@ fn native_preview_renders_assets_refreshes_and_hides() {
             ..Default::default()
         }, cx, |window,cx| cx.new(|cx| Forge::new(dir.path().into(),store,runtime,window,cx))).unwrap();
         handle.update(cx, |_, window, cx| {
-            window.resize(size(px(1600.), px(1000.)));
+            resize_without_activating(window, cx, size(px(1600.), px(1000.)));
             window.bounds_changed(cx);
         }).unwrap();
         view.update(cx, |this,cx| { this.busy = true; this.follow_preview(cx); });
@@ -1520,7 +1522,7 @@ fn native_preview_renders_assets_refreshes_and_hides() {
                     if visible == hidden { return Err(format!("Browser visibility did not follow pane: hidden={hidden}")); }
                 }
                 handle.update(cx, |_, window, cx| {
-                    window.resize(size(px(1600.),px(1000.)));
+                    resize_without_activating(window, cx, size(px(1600.), px(1000.)));
                     view.update(cx, |this,cx| { this.layout.maximized = Some(1); cx.notify(); });
                 }).map_err(|e|e.to_string())?;
                 cx.background_executor().timer(Duration::from_millis(150)).await;
@@ -2431,11 +2433,12 @@ fn capture_themes(transient: bool) {
                     .filter(|(_, wide)| !transient || !wide)
                 {
                     let setup = handle.update(cx, |_, window, cx| {
-                        window.resize(if wide {
+                        let wanted = if wide {
                             size(px(3438.), px(1385.))
                         } else {
                             size(px(1600.), px(1000.))
-                        });
+                        };
+                        resize_without_activating(window, cx, wanted);
                         window.bounds_changed(cx);
                         view.update(cx, |this, cx| {
                             this.messages.clear();
@@ -2768,6 +2771,54 @@ fn hwnd_of(window: &Window) -> windows::Win32::Foundation::HWND {
     }
 }
 
+/// Sizes a test window without activating it. `Window::resize` calls `SetWindowPos`
+/// without `SWP_NOACTIVATE`, so a hidden test window became its thread's active window,
+/// and the foreground window when the test was started from the foreground app: the
+/// maintainer's typing then landed in its composer (401 of 400 in the streaming check).
+pub(crate) fn resize_without_activating(window: &mut Window, cx: &App, size: Size<Pixels>) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::{Foundation::RECT, UI::WindowsAndMessaging::*};
+        let hwnd = hwnd_of(window);
+        let scale = window.scale_factor();
+        let (mut outer, mut inner) = (RECT::default(), RECT::default());
+        // SAFETY: reads this test's own live window rectangles into locals.
+        unsafe {
+            GetWindowRect(hwnd, &raw mut outer).expect("window rectangle");
+            GetClientRect(hwnd, &raw mut inner).expect("client rectangle");
+        }
+        let frame = |px: Pixels, outer: i32, inner: i32| {
+            (f32::from(px) * scale).round() as i32 + outer - inner
+        };
+        let width = frame(size.width, outer.right - outer.left, inner.right);
+        let height = frame(size.height, outer.bottom - outer.top, inner.bottom);
+        // After the current update, as `Window::resize` does: the size message re-enters GPUI.
+        cx.foreground_executor()
+            .spawn(async move {
+                let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+                // SAFETY: resizes this test's own window; the handle outlives the app run.
+                let _ = unsafe { SetWindowPos(hwnd, None, 0, 0, width, height, flags) };
+            })
+            .detach();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cx;
+        window.resize(size);
+    }
+}
+
+/// Whether this thread's active window or the system foreground window is one of ours.
+#[cfg(windows)]
+fn own_window_is_active() -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetActiveWindow() -> isize;
+    }
+    // SAFETY: reads this thread's active window.
+    (unsafe { GetActiveWindow() }) != 0 || own_window_is_foreground()
+}
+
 /// Whether a window of this test process is the foreground window (the user's own
 /// window changes are not ours to judge).
 #[cfg(windows)]
@@ -3000,7 +3051,7 @@ fn native_preview_latency_is_fast() -> Result<()> {
                         ..Default::default()
                     }, cx, |window, cx| cx.new(|cx| Forge::new(data, store, runtime.clone(), window, cx)))).map_err(|e| e.to_string())?;
                     handle.update(cx, |_, window, cx| {
-                        window.resize(size(px(1600.), px(1000.)));
+                        resize_without_activating(window, cx, size(px(1600.), px(1000.)));
                         window.bounds_changed(cx);
                         window.draw(cx).clear(cx);
                     }).map_err(|e| e.to_string())?;

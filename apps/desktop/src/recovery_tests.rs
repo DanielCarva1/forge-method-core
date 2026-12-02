@@ -86,7 +86,7 @@ fn connection_loss_and_interrupted_send_do_not_replay() -> Result<()> {
                     std::fs::write(data.join("preferences.json"), serde_json::to_vec(&json!({"host_executable":executable,"style":"obsidiana"}))?)?;
                     store.update_session(&work.id, |s| { s.draft = REQUEST.into(); s.attachments = vec![image.to_string_lossy().into_owned()]; s.thread = Some("recovery-thread".into()); Ok(()) })?;
                     let (handle, view) = cx.update(|cx| gpui_kit::open_window(WindowOptions { show:false, focus:false, ..Default::default() }, cx, |window,cx| cx.new(|cx| Forge::new(data.clone(),store.clone(),runtime.clone(),window,cx))))?;
-                    handle.update(cx,|_,window,cx| {window.resize(size(px(1600.),px(1000.)));window.bounds_changed(cx);})?;
+                    handle.update(cx,|_,window,cx| {crate::ui_tests::resize_without_activating(window, cx, size(px(1600.), px(1000.)));window.bounds_changed(cx);})?;
                     let case: Result<()> = async {
                         if scenario != "cancel_connect" {
                             until(cx, "host ready", |cx| view.read_with(cx, |app,_| { if let Some(e)=&app.error {return Err(anyhow!(e.clone()));} Ok(app.ready) })).await?;

@@ -190,6 +190,11 @@ Budget numbers: optimized.
 
 Draw times are CPU dispatch, not GPU presentation.
 
+Native tests size their hidden window with `resize_without_activating`, never
+`Window::resize`: it activates the window, which can then take the foreground and the
+maintainer's typing (extra characters in the streaming draft). `Streaming` fails if
+its window becomes active.
+
 Compare against the previous report before and after a change. Concurrent
 builds skew timings, so rerun on a quiet machine before trusting a difference.
 Line count is a warning signal, not a target: growth needs a reason.
