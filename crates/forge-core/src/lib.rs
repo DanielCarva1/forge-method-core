@@ -363,7 +363,11 @@ mod tests {
         store.save_draft(&work.id, "Newer".into())?;
         assert_eq!(store.session(&work.id)?.draft, "Newer");
         let reader = store.1.lock().unwrap();
-        assert!(reader.execute_batch("UPDATE session SET body='{}';").is_err());
+        assert!(
+            reader
+                .execute_batch("UPDATE session SET body='{}';")
+                .is_err()
+        );
         Ok(())
     }
     #[test]
