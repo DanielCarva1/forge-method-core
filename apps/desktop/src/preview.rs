@@ -172,8 +172,8 @@ impl Preview {
     }
 }
 
-/// WebView2 started once per window when the agent works on a web-previewable file,
-/// so the first preview reuses a running browser instead of a cold start (~1.6-2.2 s).
+/// WebView2 started once per window when an agent turn starts (or a web-previewable file
+/// changes), so the first preview reuses a running browser instead of a cold start (~1.6-2.2 s).
 #[derive(Default)]
 pub(super) enum Warmup {
     #[default]
@@ -197,11 +197,12 @@ impl panes::ResultPane {
         if !matches!(self.warmup, Warmup::Idle)
             || self.preview.browser.is_some()
             || self.preview.browser_task.is_some()
-            || !(self
-                .activity
-                .entries
-                .iter()
-                .any(|e| e.file.as_deref().is_some_and(web))
+            || !(self.activity.phase == activity::Phase::Working
+                || self
+                    .activity
+                    .entries
+                    .iter()
+                    .any(|e| e.file.as_deref().is_some_and(web))
                 || self.preview.last_change.as_deref().is_some_and(web))
         {
             return;
