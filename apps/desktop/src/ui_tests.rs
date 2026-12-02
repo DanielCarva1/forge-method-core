@@ -3015,6 +3015,13 @@ fn native_preview_latency_is_fast() -> Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(8usize);
+    // Time between the agent's first edit of the HTML file and the preview opening.
+    let lead = Duration::from_millis(
+        std::env::var("FORGE_PREVIEW_LEAD_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
+    );
     let output = PathBuf::from(
         std::env::var_os("FORGE_PERF_DIR")
             .ok_or_else(|| anyhow::anyhow!("FORGE_PERF_DIR is required"))?,
@@ -3025,6 +3032,22 @@ fn native_preview_latency_is_fast() -> Result<()> {
     );
     std::fs::create_dir_all(&output)?;
     let runtime = Arc::new(tokio::runtime::Runtime::new()?);
+    // WebView2 browser processes this test process started.
+    let browsers = || {
+        let filter = format!(
+            "ParentProcessId={} AND Name='msedgewebview2.exe'",
+            std::process::id()
+        );
+        std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!("@(Get-CimInstance Win32_Process -Filter \"{filter}\").Count"),
+            ])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .map_err(|e| e.to_string())
+    };
     let outcome = Arc::new(std::sync::Mutex::new(Err::<(), String>(
         "Preview latency check did not finish".into(),
     )));
@@ -3055,6 +3078,24 @@ fn native_preview_latency_is_fast() -> Result<()> {
                         window.bounds_changed(cx);
                         window.draw(cx).clear(cx);
                     }).map_err(|e| e.to_string())?;
+                    // The agent edits a file Forge previews without WebView2, then the HTML page.
+                    let edit = async |cx: &mut AsyncApp, file: &str, wait: Duration| -> Result<(), String> {
+                        let path = project.join(file).to_string_lossy().into_owned();
+                        handle.update(cx, |_, _, cx| view.update(cx, |this, cx| {
+                            this.protocol_event(&json!({"method":"forge/toolActivity","params":{"toolCallId":file,"kind":"edit","locations":[{"path":path}],"status":"in_progress"}}));
+                            this.follow_preview(cx);
+                        })).map_err(|e| e.to_string())?;
+                        let since = Instant::now();
+                        while since.elapsed() < wait {
+                            handle.update(cx, |_, window, cx| window.draw(cx).clear(cx)).map_err(|e| e.to_string())?;
+                            cx.background_executor().timer(Duration::from_millis(16)).await;
+                        }
+                        Ok(())
+                    };
+                    edit(cx, "note.txt", Duration::from_millis(300)).await?;
+                    let idle = browsers()?;
+                    if run == 0 && idle != "0" { return Err(format!("WebView2 started without a web-previewable file: {idle} browser processes")); }
+                    edit(cx, "index.html", lead).await?;
                     // Draws as the compositor would, asks the page what it shows, and returns when it is `expected`.
                     let until_shown = async |cx: &mut AsyncApp, expected: &str, since: Instant| -> Result<f64, String> {
                         while since.elapsed() < Duration::from_secs(10) {
@@ -3101,8 +3142,8 @@ fn native_preview_latency_is_fast() -> Result<()> {
                     refreshed.push(refresh_ms);
                 }
                 let metrics = json!({
-                    "scope": "Hidden 1600x1000 window, never shown or focused, optimized test binary, a new window and WebView2 per run in one process (run 0 also creates the WebView2 environment). Open: open_reference of an existing HTML file to the page reporting its heading and script-set title. Refresh: file save (800 ms after open) to the page reporting the new heading, through the file watcher, the 600 ms refresh spacing and a reload. Sampled every ~8 ms.",
-                    "open_ms": median_max(&opened), "refresh_ms": median_max(&refreshed),
+                    "scope": "Hidden 1600x1000 window, never shown or focused, optimized test binary, a new window and WebView2 per run in one process (run 0 also creates the WebView2 environment). Before opening, the agent edits note.txt (run 0 checks no WebView2 process started), then index.html, lead_ms before the open. Open: open_reference of an existing HTML file to the page reporting its heading and script-set title. Refresh: file save (800 ms after open) to the page reporting the new heading, through the file watcher, the 600 ms refresh spacing and a reload. Sampled every ~8 ms.",
+                    "lead_ms": lead.as_millis(), "open_ms": median_max(&opened), "refresh_ms": median_max(&refreshed),
                     "open_runs": opened, "refresh_runs": refreshed,
                 });
                 std::fs::write(output.join("metrics.json"), serde_json::to_vec_pretty(&metrics).unwrap()).map_err(|e| e.to_string())?;
