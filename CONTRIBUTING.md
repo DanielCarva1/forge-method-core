@@ -185,9 +185,10 @@ draw of its tail, against an empty profile (`FORGE_STARTUP_RUNS`, interleaved). 
 window (see `measure-desktop.ps1`) and the agent connection are not included.
 `PreviewLatency` times an HTML deliverable from open to WebView2 content ready and from a file
 save to the refreshed content, in a hidden window (`FORGE_PREVIEW_RUNS`; the first run also
-creates the WebView2 environment). Before opening, the agent edits note.txt (no WebView2 may start)
-then index.html `FORGE_PREVIEW_LEAD_MS` earlier (default 0), which starts the warm-up; for cold first opens
-run `FORGE_PREVIEW_RUNS=1` per process. Both fail if their window becomes visible or takes focus.
+creates the WebView2 environment). Run 0 checks that no WebView2 runs before any agent turn; then a turn
+edits note.txt, `FORGE_PREVIEW_TURN_MS` later (default 300) records the WebView2 processes' memory and edits
+index.html, `FORGE_PREVIEW_LEAD_MS` before the open (default 0). `FORGE_PREVIEW_TURN_END` ends the turn first
+and records the processes again. For cold first opens run `FORGE_PREVIEW_RUNS=1` per process. Both fail if their window becomes visible or takes focus.
 Budget numbers: optimized.
 
 Draw times are CPU dispatch, not GPU presentation.
