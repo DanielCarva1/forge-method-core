@@ -172,11 +172,73 @@ impl Preview {
     }
 }
 
+/// WebView2 started once per window when the agent works on a web-previewable file,
+/// so the first preview reuses a running browser instead of a cold start (~1.6-2.2 s).
+#[derive(Default)]
+pub(super) enum Warmup {
+    #[default]
+    Idle,
+    /// Owns the task, which is cancelled with the window.
+    Starting {
+        _task: Task<()>,
+    },
+    Ready(wry::WebView),
+    Done,
+}
+
 impl panes::ResultPane {
+    pub(super) fn warm_browser(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let web = |file: &str| {
+            Path::new(file)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(artifacts::is_web)
+        };
+        if !matches!(self.warmup, Warmup::Idle)
+            || self.preview.browser.is_some()
+            || self.preview.browser_task.is_some()
+            || !(self
+                .activity
+                .entries
+                .iter()
+                .any(|e| e.file.as_deref().is_some_and(web))
+                || self.preview.last_change.as_deref().is_some_and(web))
+        {
+            return;
+        }
+        let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) else {
+            self.warmup = Warmup::Done;
+            return;
+        };
+        let parent = handle.as_raw();
+        let data = self.data.clone();
+        self.warmup = Warmup::Starting {
+            _task: cx.spawn_in(window, async move |view, cx| {
+                // SAFETY: the HWND belongs to this window, which owns this task and cancels it on close.
+                let parent = unsafe { raw_window_handle::WindowHandle::borrow_raw(parent) };
+                let mut context = wry::WebContext::new(Some(data.join("PreviewBrowser")));
+                let result = wry::WebViewBuilder::new_with_web_context(&mut context)
+                    .with_focused(false)
+                    .with_visible(false)
+                    .with_incognito(true)
+                    .build_as_child_async(&parent)
+                    .await;
+                let _ = view.update(cx, |this, cx| {
+                    this.warmup = match result {
+                        Ok(warm) if this.preview.browser.is_none() => Warmup::Ready(warm),
+                        _ => Warmup::Done,
+                    };
+                    cx.notify();
+                });
+            }),
+        };
+    }
+
     pub(super) fn prepare_browser(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.preview.browser.is_some()
             || self.preview.browser_task.is_some()
             || self.preview.loading()
+            || matches!(self.warmup, Warmup::Starting { .. })
             || !matches!(self.preview.content, Content::Web)
         {
             return;
@@ -201,6 +263,10 @@ impl panes::ResultPane {
         let request = self.preview.request;
         let loading = self.preview.loading.clone();
         loading.store(true, Ordering::Relaxed);
+        let environment = match &self.warmup {
+            Warmup::Ready(warm) => Some(wry::WebViewExtWindows::environment(warm)),
+            _ => None,
+        };
         self.preview.browser_task = Some(cx.spawn_in(window, async move |view, cx| {
         // The task belongs to this window's Forge entity and is cancelled with the preview.
         // Await WebView2 outside a GPUI update: its synchronous builder pumps messages
@@ -208,7 +274,11 @@ impl panes::ResultPane {
         // SAFETY: the HWND belongs to this window, which owns this task and cancels it on close.
         let parent = unsafe { raw_window_handle::WindowHandle::borrow_raw(parent) };
         let mut context = wry::WebContext::new(Some(data.join("PreviewBrowser")));
-        let result = wry::WebViewBuilder::new_with_web_context(&mut context)
+        let mut builder = wry::WebViewBuilder::new_with_web_context(&mut context);
+        if let Some(environment) = environment {
+            builder = wry::WebViewBuilderExtWindows::with_environment(builder, environment);
+        }
+        let result = builder
             .with_url(&url)
             .with_focused(false)
             .with_visible(false)
@@ -266,6 +336,7 @@ impl panes::ResultPane {
                 return;
             }
             this.preview.browser_task = None;
+            this.warmup = Warmup::Done;
             match result {
                 Ok(browser) => this.preview.browser = Some(cx.new(|_| WebView::new(browser))),
                 Err(e) => {

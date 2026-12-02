@@ -11,6 +11,11 @@ pub enum Target {
     External(PathBuf),
 }
 
+/// A file extension the result pane shows in the WebView2 browser.
+pub fn is_web(ext: &str) -> bool {
+    ["html", "htm", "pdf", "svg", "mp3", "wav", "mp4"].contains(&ext.to_ascii_lowercase().as_str())
+}
+
 impl Target {
     pub fn resolve(root: &Path, reference: &str) -> Result<Self> {
         if reference.starts_with("http://") || reference.starts_with("https://") {
@@ -35,10 +40,7 @@ impl Target {
             .to_ascii_lowercase();
         Ok(if crate::attachments::is_image(&path.to_string_lossy()) {
             Self::Image(path)
-        } else if matches!(
-            ext.as_str(),
-            "html" | "htm" | "pdf" | "svg" | "mp3" | "wav" | "mp4"
-        ) {
+        } else if is_web(&ext) {
             let root = root
                 .canonicalize()
                 .ok()

@@ -763,6 +763,7 @@ impl Render for ResultPane {
         let style = appearance::Style::read(&self.appearance);
         let dark = appearance::is_dark(&self.appearance, cx);
         let muted = cx.theme().muted_foreground;
+        self.warm_browser(window, cx);
         self.prepare_browser(window, cx);
         let image = match &self.preview.content {
             preview::Content::Image(image) => Some(image.clone()),
