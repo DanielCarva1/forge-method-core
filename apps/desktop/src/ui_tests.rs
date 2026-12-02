@@ -3033,20 +3033,35 @@ fn native_preview_latency_is_fast() -> Result<()> {
     std::fs::create_dir_all(&output)?;
     let runtime = Arc::new(tokio::runtime::Runtime::new()?);
     // WebView2 browser processes this test process started.
-    let browsers = || {
-        let filter = format!(
-            "ParentProcessId={} AND Name='msedgewebview2.exe'",
-            std::process::id()
-        );
-        std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!("@(Get-CimInstance Win32_Process -Filter \"{filter}\").Count"),
-            ])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-            .map_err(|e| e.to_string())
+    let browsers = || -> Result<usize, String> {
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        };
+        let mut count = 0;
+        // SAFETY: test-only process listing into an owned, sized entry; the snapshot is closed below.
+        unsafe {
+            let snapshot =
+                CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).map_err(|e| e.to_string())?;
+            let mut entry = PROCESSENTRY32W {
+                dwSize: size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            let mut next = Process32FirstW(snapshot, &raw mut entry);
+            while next.is_ok() {
+                let name = String::from_utf16_lossy(&entry.szExeFile);
+                if entry.th32ParentProcessID == std::process::id()
+                    && name
+                        .trim_end_matches('\0')
+                        .eq_ignore_ascii_case("msedgewebview2.exe")
+                {
+                    count += 1;
+                }
+                next = Process32NextW(snapshot, &raw mut entry);
+            }
+            let _ = windows::Win32::Foundation::CloseHandle(snapshot);
+        }
+        Ok(count)
     };
     let outcome = Arc::new(std::sync::Mutex::new(Err::<(), String>(
         "Preview latency check did not finish".into(),
@@ -3095,7 +3110,7 @@ fn native_preview_latency_is_fast() -> Result<()> {
                     };
                     edit(cx, "note.txt", Duration::from_millis(300)).await?;
                     let idle = browsers()?;
-                    if run == 0 && idle != "0" { return Err(format!("WebView2 started without a web-previewable file: {idle} browser processes")); }
+                    if run == 0 && idle != 0 { return Err(format!("WebView2 started without a web-previewable file: {idle} browser processes")); }
                     edit(cx, "index.html", lead).await?;
                     // Draws as the compositor would, asks the page what it shows, and returns when it is `expected`.
                     let until_shown = async |cx: &mut AsyncApp, expected: &str, since: Instant| -> Result<f64, String> {

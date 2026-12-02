@@ -37,6 +37,9 @@ windows = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_UI_Window
 [dev-dependencies]
 gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-fast", "component", "assets", "test-support"] }
 
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.61", features = ["Win32_System_Diagnostics_ToolHelp"] }
+
 [[example]]
 name = "recovery-host"
 path = "tests/support/recovery_host.rs"
