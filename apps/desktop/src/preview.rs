@@ -172,8 +172,9 @@ impl Preview {
     }
 }
 
-/// WebView2 started once per window when an agent turn starts (or a web-previewable file
-/// changes), so the first preview reuses a running browser instead of a cold start (~1.6-2.2 s).
+/// WebView2 started when an agent turn starts (or a web-previewable file changes), so the first
+/// preview reuses a running browser instead of a cold start (~1.6-2.2 s). Released when the turn
+/// ends without a preview (~130 MiB across its processes) and warmed again by the next turn.
 #[derive(Default)]
 pub(super) enum Warmup {
     #[default]
@@ -183,6 +184,7 @@ pub(super) enum Warmup {
         _task: Task<()>,
     },
     Ready(wry::WebView),
+    Released,
     Done,
 }
 
@@ -194,17 +196,25 @@ impl panes::ResultPane {
                 .and_then(|e| e.to_str())
                 .is_some_and(artifacts::is_web)
         };
-        if !matches!(self.warmup, Warmup::Idle)
-            || self.preview.browser.is_some()
-            || self.preview.browser_task.is_some()
-            || !(self.activity.phase == activity::Phase::Working
-                || self
-                    .activity
-                    .entries
-                    .iter()
-                    .any(|e| e.file.as_deref().is_some_and(web))
-                || self.preview.last_change.as_deref().is_some_and(web))
+        let working = self.activity.phase == activity::Phase::Working;
+        if matches!(self.warmup, Warmup::Ready(_))
+            && !working
+            && !matches!(self.preview.content, Content::Web | Content::Loading)
         {
+            self.warmup = Warmup::Released;
+        }
+        let file = self
+            .activity
+            .entries
+            .iter()
+            .any(|e| e.file.as_deref().is_some_and(web))
+            || self.preview.last_change.as_deref().is_some_and(web);
+        let wanted = match self.warmup {
+            Warmup::Idle => working || file,
+            Warmup::Released => working,
+            _ => false,
+        };
+        if !wanted || self.preview.browser.is_some() || self.preview.browser_task.is_some() {
             return;
         }
         let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) else {
