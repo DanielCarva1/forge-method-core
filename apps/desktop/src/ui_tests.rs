@@ -817,14 +817,18 @@ fn native_history_and_import_keep_input_responsive() -> Result<()> {
                 let mut history_draw_ms = Vec::new();
                 for (index, name) in [(0, "top"), (1000, "middle"), (1999, "tail")] {
                     let frame = Instant::now();
-                    handle.update(cx, |_, window, cx| {
-                        view.update(cx, |this, cx| {
-                            this.scroll.scroll_to(ListOffset { item_ix: index, offset_in_item: px(0.) });
-                            cx.notify();
-                        });
+                    let drawn = handle.update(cx, |_, window, cx| {
+                        let conversation = view.read(cx).panes.as_ref().expect("built in new").conversation.clone();
+                        let before = conversation.read(cx).renders;
+                        view.update(cx, |this, _| this.scroll.scroll_to(ListOffset { item_ix: index, offset_in_item: px(0.) }));
+                        // The list lives in the cached conversation view: notifying only the
+                        // root reuses its last frame on gpui-pre, which then draws no scroll.
+                        conversation.update(cx, |_, cx| cx.notify());
                         window.draw(cx).clear(cx);
+                        conversation.read(cx).renders > before
                     }).map_err(|e| e.to_string())?;
                     history_draw_ms.push(frame.elapsed().as_secs_f64() * 1000.);
+                    if !drawn { return Err(format!("The {name} jump did not draw the conversation")); }
                     cx.background_executor().timer(Duration::from_millis(250)).await;
                     handle.update(cx, |_, window, cx| -> Result<()> {
                         window.draw(cx).clear(cx);
