@@ -89,6 +89,7 @@ impl Store {
             PRAGMA user_version=1;")?;
         let reader = Connection::open(path)?;
         reader.busy_timeout(Duration::from_secs(5))?;
+        reader.pragma_update(None, "query_only", true)?;
         Ok(Self(Mutex::new(conn), Mutex::new(reader)))
     }
 
@@ -361,6 +362,8 @@ mod tests {
         drop(writer);
         store.save_draft(&work.id, "Newer".into())?;
         assert_eq!(store.session(&work.id)?.draft, "Newer");
+        let reader = store.1.lock().unwrap();
+        assert!(reader.execute_batch("UPDATE session SET body='{}';").is_err());
         Ok(())
     }
     #[test]
