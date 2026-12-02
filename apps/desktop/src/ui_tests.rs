@@ -3032,13 +3032,25 @@ fn native_preview_latency_is_fast() -> Result<()> {
     );
     std::fs::create_dir_all(&output)?;
     let runtime = Arc::new(tokio::runtime::Runtime::new()?);
-    // WebView2 browser processes this test process started.
-    let browsers = || -> Result<usize, String> {
+    #[repr(C)]
+    struct Counters {
+        cb: u32,
+        faults: u32,
+        sizes: [usize; 9],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        fn K32GetProcessMemoryInfo(process: isize, counters: *mut Counters, cb: u32) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    // WebView2 processes descending from this test process: (count, private MiB, working set MiB).
+    let browsers = || -> Result<(usize, f64, f64), String> {
         use windows::Win32::System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
             TH32CS_SNAPPROCESS,
         };
-        let mut count = 0;
+        let mut all = vec![];
         // SAFETY: test-only process listing into an owned, sized entry; the snapshot is closed below.
         unsafe {
             let snapshot =
@@ -3050,19 +3062,50 @@ fn native_preview_latency_is_fast() -> Result<()> {
             let mut next = Process32FirstW(snapshot, &raw mut entry);
             while next.is_ok() {
                 let name = String::from_utf16_lossy(&entry.szExeFile);
-                if entry.th32ParentProcessID == std::process::id()
-                    && name
-                        .trim_end_matches('\0')
-                        .eq_ignore_ascii_case("msedgewebview2.exe")
+                if name
+                    .trim_end_matches('\0')
+                    .eq_ignore_ascii_case("msedgewebview2.exe")
                 {
-                    count += 1;
+                    all.push((entry.th32ProcessID, entry.th32ParentProcessID));
                 }
                 next = Process32NextW(snapshot, &raw mut entry);
             }
             let _ = windows::Win32::Foundation::CloseHandle(snapshot);
         }
-        Ok(count)
+        let mut tree = vec![std::process::id()];
+        while let Some(&(pid, _)) = all
+            .iter()
+            .find(|(pid, parent)| tree.contains(parent) && !tree.contains(pid))
+        {
+            tree.push(pid);
+        }
+        let (mut private, mut working) = (0., 0.);
+        for &pid in &tree[1..] {
+            let mut c = Counters {
+                cb: size_of::<Counters>() as u32,
+                faults: 0,
+                sizes: [0; 9],
+            };
+            // SAFETY: a query-only handle to a listed process, closed below; `c` is a live local of `cb` bytes.
+            unsafe {
+                let process = OpenProcess(0x1000 | 0x0010, 0, pid);
+                if process != 0 {
+                    K32GetProcessMemoryInfo(process, &raw mut c, c.cb);
+                    CloseHandle(process);
+                }
+            }
+            private += c.sizes[8] as f64 / 1_048_576.;
+            working += c.sizes[1] as f64 / 1_048_576.;
+        }
+        Ok((tree.len() - 1, private, working))
     };
+    // Time the agent's turn runs before it edits the page.
+    let turn = Duration::from_millis(
+        std::env::var("FORGE_PREVIEW_TURN_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(300),
+    );
     let outcome = Arc::new(std::sync::Mutex::new(Err::<(), String>(
         "Preview latency check did not finish".into(),
     )));
@@ -3073,7 +3116,7 @@ fn native_preview_latency_is_fast() -> Result<()> {
         let _anchor = gpui_kit::open_window(WindowOptions { show: false, focus: false, ..Default::default() }, cx, |_, cx| cx.new(|_| gpui::Empty)).unwrap();
         cx.spawn(async move |cx| {
             let check = async {
-                let (mut opened, mut refreshed) = (vec![], vec![]);
+                let (mut opened, mut refreshed, mut turn_browsers) = (vec![], vec![], vec![]);
                 for run in 0..runs {
                     let data = output.join(format!("data-{run}"));
                     let project = output.join(format!("project-{run}"));
@@ -3108,9 +3151,15 @@ fn native_preview_latency_is_fast() -> Result<()> {
                         }
                         Ok(())
                     };
-                    edit(cx, "note.txt", Duration::from_millis(300)).await?;
-                    let idle = browsers()?;
-                    if run == 0 && idle != 0 { return Err(format!("WebView2 started without a web-previewable file: {idle} browser processes")); }
+                    for _ in 0..20 {
+                        handle.update(cx, |_, window, cx| window.draw(cx).clear(cx)).map_err(|e| e.to_string())?;
+                        cx.background_executor().timer(Duration::from_millis(16)).await;
+                    }
+                    let idle = browsers()?.0;
+                    if run == 0 && idle != 0 { return Err(format!("WebView2 started before any agent turn: {idle} processes")); }
+                    edit(cx, "note.txt", turn).await?;
+                    let (count, private, working) = browsers()?;
+                    turn_browsers.push(json!({"processes": count, "private_mib": private, "working_set_mib": working}));
                     edit(cx, "index.html", lead).await?;
                     // Draws as the compositor would, asks the page what it shows, and returns when it is `expected`.
                     let until_shown = async |cx: &mut AsyncApp, expected: &str, since: Instant| -> Result<f64, String> {
@@ -3158,8 +3207,8 @@ fn native_preview_latency_is_fast() -> Result<()> {
                     refreshed.push(refresh_ms);
                 }
                 let metrics = json!({
-                    "scope": "Hidden 1600x1000 window, never shown or focused, optimized test binary, a new window and WebView2 per run in one process (run 0 also creates the WebView2 environment). Before opening, the agent edits note.txt (run 0 checks no WebView2 process started), then index.html, lead_ms before the open. Open: open_reference of an existing HTML file to the page reporting its heading and script-set title. Refresh: file save (800 ms after open) to the page reporting the new heading, through the file watcher, the 600 ms refresh spacing and a reload. Sampled every ~8 ms.",
-                    "lead_ms": lead.as_millis(), "open_ms": median_max(&opened), "refresh_ms": median_max(&refreshed),
+                    "scope": "Hidden 1600x1000 window, never shown or focused, optimized test binary, a new window and WebView2 per run in one process (run 0 also creates the WebView2 environment). Run 0 first checks that no WebView2 process runs before any agent turn. Then a turn starts and edits note.txt, turn_ms later the WebView2 processes are measured (browsers_before_page) and index.html is edited, lead_ms before the open. Open: open_reference of an existing HTML file to the page reporting its heading and script-set title. Refresh: file save (800 ms after open) to the page reporting the new heading, through the file watcher, the 600 ms refresh spacing and a reload. Sampled every ~8 ms.",
+                    "turn_ms": turn.as_millis(), "browsers_before_page": turn_browsers, "lead_ms": lead.as_millis(), "open_ms": median_max(&opened), "refresh_ms": median_max(&refreshed),
                     "open_runs": opened, "refresh_runs": refreshed,
                 });
                 std::fs::write(output.join("metrics.json"), serde_json::to_vec_pretty(&metrics).unwrap()).map_err(|e| e.to_string())?;
