@@ -187,8 +187,8 @@ window (see `measure-desktop.ps1`) and the agent connection are not included.
 save to the refreshed content, in a hidden window (`FORGE_PREVIEW_RUNS`; the first run also
 creates the WebView2 environment). Run 0 checks that no WebView2 runs before any agent turn; then a turn
 edits note.txt, `FORGE_PREVIEW_TURN_MS` later (default 300) records the WebView2 processes' memory and edits
-index.html, `FORGE_PREVIEW_LEAD_MS` before the open (default 0). `FORGE_PREVIEW_TURN_END` ends the turn first
-and records the processes again. For cold first opens run `FORGE_PREVIEW_RUNS=1` per process. Both fail if their window becomes visible or takes focus.
+index.html, `FORGE_PREVIEW_LEAD_MS` before the open (default 0). `FORGE_PREVIEW_TURN_END` ends the turn first,
+records the frame that releases the warm browser, and fails unless its processes exit within 10 s. For cold first opens run `FORGE_PREVIEW_RUNS=1` per process. Both fail if their window becomes visible or takes focus.
 Budget numbers: optimized.
 
 Draw times are CPU dispatch, not GPU presentation.

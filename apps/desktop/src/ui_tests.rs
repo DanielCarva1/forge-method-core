@@ -3177,12 +3177,30 @@ fn native_preview_latency_is_fast() -> Result<()> {
                             this.protocol_event(&json!({"method":"turn/completed","params":{"turn":{"status":"completed"}}}));
                             this.follow_preview(cx);
                         })).map_err(|e| e.to_string())?;
+                        // The slowest frame after the turn ends: releasing the warm browser must not land in one.
+                        let (mut slowest, mut release) = (0f64, None);
                         for _ in 0..90 {
-                            handle.update(cx, |_, window, cx| window.draw(cx).clear(cx)).map_err(|e| e.to_string())?;
+                            let frame = Instant::now();
+                            let released = handle.update(cx, |_, window, cx| {
+                                let warm = |cx: &App| matches!(view.read(cx).result().read(cx).warmup, preview::Warmup::Ready(_));
+                                let before = warm(cx);
+                                window.draw(cx).clear(cx);
+                                before && !warm(cx)
+                            }).map_err(|e| e.to_string())?;
+                            let ms = frame.elapsed().as_secs_f64() * 1000.;
+                            slowest = slowest.max(ms);
+                            if released { release = Some(ms); }
                             cx.background_executor().timer(Duration::from_millis(16)).await;
                         }
-                        let (count, private, working) = browsers()?;
-                        turn_browsers.push(json!({"after_turn": true, "processes": count, "private_mib": private, "working_set_mib": working}));
+                        let mut left = browsers()?;
+                        let since = Instant::now();
+                        while left.0 != 0 && since.elapsed() < Duration::from_secs(10) {
+                            cx.background_executor().timer(Duration::from_millis(100)).await;
+                            left = browsers()?;
+                        }
+                        let (count, private, working) = left;
+                        if count != 0 { return Err(format!("{count} WebView2 processes left 10 s after the turn ended")); }
+                        turn_browsers.push(json!({"after_turn": true, "processes": count, "private_mib": private, "working_set_mib": working, "slowest_frame_ms": slowest, "release_frame_ms": release}));
                     }
                     edit(cx, "index.html", lead).await?;
                     // Draws as the compositor would, asks the page what it shows, and returns when it is `expected`.

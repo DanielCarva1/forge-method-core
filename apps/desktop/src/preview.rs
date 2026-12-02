@@ -200,8 +200,10 @@ impl panes::ResultPane {
         if matches!(self.warmup, Warmup::Ready(_))
             && !working
             && !matches!(self.preview.content, Content::Web | Content::Loading)
+            && let Warmup::Ready(warm) = std::mem::replace(&mut self.warmup, Warmup::Released)
         {
-            self.warmup = Warmup::Released;
+            // WebView2's synchronous teardown (8-27 ms) runs on the UI thread after this frame.
+            cx.spawn(async move |_, _| drop(warm)).detach();
         }
         let file = self
             .activity
